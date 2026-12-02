@@ -69,6 +69,20 @@
 				/>
 			</div>
 
+			<div class="input-group" style="max-width: 420px;">
+				<span class="input-group-text bg-dark text-light border-secondary">
+					<i class="bi bi-funnel-fill"></i>
+				</span>
+				<input
+					type="text"
+					class="form-control"
+					placeholder="Search (e.g., timeout http.status:>=500 -level:debug)"
+					title={'Words and "phrases" match text and attribute values. field:value, field:>=N, field:prefix*, field:* and a leading - for NOT. Quote text containing a colon.'}
+					bind:value={manager.q}
+					onkeypress={handleKeyPress}
+				/>
+			</div>
+
 			<SelectLevel bind:level={manager.level} onChange={handleSearch} />
 
 			<button class="btn btn-primary" onclick={handleSearch}>

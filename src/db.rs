@@ -5,6 +5,76 @@ use std::sync::Arc;
 use tokio_rusqlite::Connection as AsyncConnection;
 use tokio_rusqlite::rusqlite::{Connection, Result as SqliteResult, params};
 
+/// The tables that have a full-text index.
+///
+/// Each index holds one `text` column: the record's message (or name) followed
+/// by the values of its attributes, so a search finds a record by anything a
+/// person reading it would see. It uses the trigram tokenizer, which matches any
+/// substring (3 characters or more) without regard to case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchSource {
+    Logs,
+    Spans,
+    Events,
+}
+
+impl SearchSource {
+    pub const ALL: [SearchSource; 3] = [Self::Logs, Self::Spans, Self::Events];
+
+    fn table(self) -> &'static str {
+        match self {
+            Self::Logs => "logs",
+            Self::Spans => "spans",
+            Self::Events => "span_events",
+        }
+    }
+
+    /// Name of the full-text index for this table.
+    pub fn index(self) -> &'static str {
+        match self {
+            Self::Logs => "logs_fts",
+            Self::Spans => "spans_fts",
+            Self::Events => "span_events_fts",
+        }
+    }
+
+    /// The indexed text for a row, as SQL over the row alias `row`
+    /// (`new` or `old` in a trigger, the table name in a plain query).
+    fn text_expr(self, row: &str) -> String {
+        let title = match self {
+            Self::Logs => "message",
+            Self::Spans | Self::Events => "name",
+        };
+        format!(
+            "coalesce({row}.{title}, '') || ' ' || coalesce(\
+                CASE WHEN json_valid({row}.attributes) \
+                THEN (SELECT group_concat(value, ' ') FROM json_each({row}.attributes)) END, '')"
+        )
+    }
+
+    fn search_index_ddl(self) -> String {
+        let (table, index) = (self.table(), self.index());
+        let new_text = self.text_expr("new");
+        format!(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS {index} USING fts5(text, tokenize = 'trigram');
+
+             CREATE TRIGGER IF NOT EXISTS {table}_search_insert AFTER INSERT ON {table} BEGIN
+                 INSERT INTO {index}(rowid, text) VALUES (new.id, {new_text});
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS {table}_search_delete AFTER DELETE ON {table} BEGIN
+                 DELETE FROM {index} WHERE rowid = old.id;
+             END;"
+        )
+    }
+
+    fn search_index_backfill(self) -> String {
+        let (table, index) = (self.table(), self.index());
+        let text = self.text_expr(table);
+        format!("INSERT INTO {index}(rowid, text) SELECT id, {text} FROM {table};")
+    }
+}
+
 /// A record together with the row identity the database assigned to it.
 ///
 /// Derefs to the record, so callers that only care about the fields can ignore
@@ -86,7 +156,9 @@ impl Database {
         let conn = AsyncConnection::open(path).await?;
 
         conn.call(|conn| {
+            Self::configure(conn, true)?;
             Self::create_tables(conn)?;
+            Self::migrate(conn)?;
             Ok(())
         })
         .await?;
@@ -101,7 +173,9 @@ impl Database {
         let conn = AsyncConnection::open_in_memory().await?;
 
         conn.call(|conn| {
+            Self::configure(conn, false)?;
             Self::create_tables(conn)?;
+            Self::migrate(conn)?;
             Ok(())
         })
         .await?;
@@ -109,6 +183,44 @@ impl Database {
         Ok(Self {
             conn: Arc::new(conn),
         })
+    }
+
+    /// Per-connection settings.
+    fn configure(conn: &Connection, persistent: bool) -> SqliteResult<()> {
+        if persistent {
+            // Readers don't block the writer, and commits don't each wait for a
+            // full fsync. A crash can lose the last few commits, which is fine
+            // for a cache of recent telemetry.
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
+        // `INSERT OR REPLACE` on spans deletes the old row implicitly. SQLite
+        // only runs delete triggers for that when this is on, and the search
+        // index relies on those triggers to forget the old row.
+        conn.pragma_update(None, "recursive_triggers", true)?;
+        Ok(())
+    }
+
+    /// Bring the schema up to date. `user_version` records how far a database
+    /// file has got, so new objects are added to existing files exactly once.
+    fn migrate(conn: &Connection) -> SqliteResult<()> {
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+
+        if version < 1 {
+            let tx = conn.unchecked_transaction()?;
+            for source in SearchSource::ALL {
+                tx.execute_batch(&source.search_index_ddl())?;
+            }
+            // Index whatever the tables already hold; new rows are covered by
+            // the triggers created above.
+            for source in SearchSource::ALL {
+                tx.execute_batch(&source.search_index_backfill())?;
+            }
+            tx.pragma_update(None, "user_version", 1)?;
+            tx.commit()?;
+        }
+
+        Ok(())
     }
 
     fn create_tables(conn: &Connection) -> SqliteResult<()> {
@@ -857,6 +969,8 @@ pub struct CommonFilters {
     pub message: Option<String>,
     pub span_id: Option<String>,
     pub trace_id: Option<String>,
+    /// A parsed `q` search, ANDed with the filters above.
+    pub query: Option<crate::query::Query>,
 }
 
 impl CommonFilters {
@@ -892,12 +1006,24 @@ impl CommonFilters {
         }
     }
 
+    fn filter_query(
+        &self,
+        source: SearchSource,
+        query: &mut String,
+        params: &mut Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>>,
+    ) {
+        if let Some(q) = &self.query {
+            q.apply(source, query, params);
+        }
+    }
+
     pub fn filter_spans(
         &self,
         query: &mut String,
         params: &mut Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>>,
     ) {
         self.filter_common(query, params);
+        self.filter_query(SearchSource::Spans, query, params);
         if let Some(message) = &self.message {
             query.push_str(" AND name LIKE ?");
             params.push(Box::new(format!("%{message}%")));
@@ -910,6 +1036,7 @@ impl CommonFilters {
         params: &mut Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>>,
     ) {
         self.filter_common(query, params);
+        self.filter_query(SearchSource::Events, query, params);
         if let Some(message) = &self.message {
             query.push_str(" AND name LIKE ?");
             params.push(Box::new(format!("%{message}%")));
@@ -922,6 +1049,7 @@ impl CommonFilters {
         params: &mut Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>>,
     ) {
         self.filter_common(query, params);
+        self.filter_query(SearchSource::Logs, query, params);
         if let Some(message) = &self.message {
             query.push_str(" AND message LIKE ?");
             params.push(Box::new(format!("%{message}%")));
@@ -1234,5 +1362,230 @@ mod cursor_tests {
         for bad in ["", "1", "1.2", "1.2.3.4", "a.b.c", "1.-2.3", "1..3"] {
             assert!(bad.parse::<RecordCursor>().is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use crate::query::Query;
+
+    fn log(message: &str, attributes: Option<&str>) -> LogRecord {
+        LogRecord {
+            timestamp: 1,
+            service_name: Some("svc".into()),
+            level: Some(Level::Info),
+            target: None,
+            message: Some(message.into()),
+            span_id: None,
+            trace_id: None,
+            attributes: attributes.map(String::from),
+        }
+    }
+
+    async fn search(db: &Database, q: &str) -> Vec<String> {
+        let filter = LogFilter {
+            common: CommonFilters {
+                query: Some(Query::parse(q).unwrap()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut messages: Vec<String> = db
+            .query_logs(filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.message.clone().unwrap())
+            .collect();
+        messages.sort();
+        messages
+    }
+
+    async fn sample() -> Database {
+        let db = Database::in_memory().await.unwrap();
+        for (message, attributes) in [
+            ("Connection reset by peer", Some(r#"{"http.status":502,"user.id":"u-42"}"#)),
+            ("request ok", Some(r#"{"http.status":200,"http.route":"/api/items"}"#)),
+            ("request failed", Some(r#"{"http.status":"500","http.route":"/health"}"#)),
+            ("plain 100% done_now", None),
+        ] {
+            db.insert_log(log(message, attributes)).await.unwrap();
+        }
+        db
+    }
+
+    #[tokio::test]
+    async fn free_text_is_case_insensitive_substring() {
+        let db = sample().await;
+        assert_eq!(search(&db, "reset").await, ["Connection reset by peer"]);
+        assert_eq!(search(&db, "CONNECTION").await, ["Connection reset by peer"]);
+        assert_eq!(search(&db, "nnectio").await, ["Connection reset by peer"]);
+        assert_eq!(search(&db, r#""reset by""#).await, ["Connection reset by peer"]);
+        assert_eq!(search(&db, "reset peer").await, ["Connection reset by peer"]);
+        assert!(search(&db, r#""peer reset""#).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn free_text_searches_attribute_values() {
+        let db = sample().await;
+        assert_eq!(search(&db, "u-42").await, ["Connection reset by peer"]);
+        assert_eq!(search(&db, "/api/items").await, ["request ok"]);
+        // Keys are not indexed, only values.
+        assert!(search(&db, "user.id").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn short_terms_and_wildcards_are_literal() {
+        let db = sample().await;
+        assert_eq!(search(&db, "ok").await, ["request ok"]);
+        assert_eq!(search(&db, "%").await, ["plain 100% done_now"]);
+        assert_eq!(search(&db, "_").await, ["plain 100% done_now"]);
+        assert_eq!(search(&db, "100%").await, ["plain 100% done_now"]);
+        assert_eq!(search(&db, "e_n").await, ["plain 100% done_now"]);
+        assert!(search(&db, "d%e").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn attribute_fields() {
+        let db = sample().await;
+        assert_eq!(search(&db, "http.status:502").await, ["Connection reset by peer"]);
+        assert_eq!(search(&db, "http.status:500").await, ["request failed"]);
+        // Numeric comparison only looks at real numbers: the string "500" is not one.
+        assert_eq!(
+            search(&db, "http.status:>=200").await,
+            ["Connection reset by peer", "request ok"]
+        );
+        assert_eq!(search(&db, "http.status:<300").await, ["request ok"]);
+        assert_eq!(search(&db, "http.route:/api/*").await, ["request ok"]);
+        assert_eq!(search(&db, "http.route:/API/*").await, ["request ok"]);
+        assert_eq!(search(&db, "user.id:*").await, ["Connection reset by peer"]);
+        assert_eq!(search(&db, "nope:*").await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn negation_keeps_records_without_the_field() {
+        let db = sample().await;
+        assert_eq!(
+            search(&db, "-http.status:200").await,
+            ["Connection reset by peer", "plain 100% done_now", "request failed"]
+        );
+        assert_eq!(
+            search(&db, "request -failed").await,
+            ["request ok"]
+        );
+        assert_eq!(search(&db, "-user.id:*").await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn builtin_fields_and_combinations() {
+        let db = sample().await;
+        assert_eq!(search(&db, "service:svc level:info").await.len(), 4);
+        assert!(search(&db, "service:other").await.is_empty());
+        assert_eq!(search(&db, "level:>=warn").await.len(), 0);
+        assert_eq!(search(&db, "level:>=info request http.status:200").await, ["request ok"]);
+    }
+
+    #[tokio::test]
+    async fn hostile_input_is_data_not_syntax() {
+        let db = sample().await;
+        for q in [
+            r#""'; DROP TABLE logs; --""#,
+            r#"a:"x' OR '1'='1""#,
+            r#""AND OR NOT NEAR(""#,
+            r#""\"""#,
+            "x*y",
+            r#"f":"#,
+        ] {
+            if let Ok(parsed) = Query::parse(q) {
+                let filter = LogFilter {
+                    common: CommonFilters {
+                        query: Some(parsed),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                db.query_logs(filter).await.unwrap();
+            }
+        }
+        assert_eq!(search(&db, "reset").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn index_follows_deletes_and_replaced_spans() {
+        let db = Database::in_memory().await.unwrap();
+        let span = |name: &str| SpanRecord {
+            trace_id: "t".into(),
+            span_id: "s1".into(),
+            parent_span_id: None,
+            service_name: None,
+            name: name.into(),
+            kind: None,
+            start_time: 1,
+            end_time: Some(2),
+            level: None,
+            target: None,
+            attributes: Some(r#"{"k":"alpha"}"#.into()),
+            events: None,
+            status: None,
+        };
+        let count = |db: &Database, q: &str| {
+            let filter = SpanFilter {
+                common: CommonFilters {
+                    query: Some(Query::parse(q).unwrap()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let db = db.clone();
+            async move { db.query_spans(filter).await.unwrap().len() }
+        };
+
+        db.insert_span(span("first version")).await.unwrap();
+        assert_eq!(count(&db, "first").await, 1);
+
+        // Replacing the row must drop its old index entry.
+        db.insert_span(span("second version")).await.unwrap();
+        assert_eq!(count(&db, "first").await, 0);
+        assert_eq!(count(&db, "second").await, 1);
+
+        db.cleanup_old_records(-10).await.unwrap();
+        assert_eq!(count(&db, "second").await, 0);
+        let leftover: i64 = db
+            .conn
+            .call(|c| c.query_row("SELECT count(*) FROM spans_fts", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(leftover, 0);
+    }
+
+    #[tokio::test]
+    async fn existing_database_is_indexed_on_upgrade() {
+        let dir = std::env::temp_dir().join(format!("arboretum-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        let _ = std::fs::remove_file(&path);
+
+        // A database from before search existed: tables and rows, user_version 0.
+        {
+            let conn = Connection::open(&path).unwrap();
+            Database::create_tables(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO logs (timestamp, message, attributes, created_at)
+                 VALUES (1, 'legacy entry', '{\"k\":\"needle\"}', 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Database::new(&path).await.unwrap();
+        assert_eq!(search(&db, "needle").await, ["legacy entry"]);
+
+        // Opening it again must not index everything a second time.
+        drop(db);
+        let db = Database::new(&path).await.unwrap();
+        assert_eq!(search(&db, "legacy").await.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

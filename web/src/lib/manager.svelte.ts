@@ -17,6 +17,7 @@ export class ArboretumManager {
 	service_name: string | null = $state(null);
 	target: string | null = $state(null);
 	message: string | null = $state(null);
+	q: string | null = $state(null);
 	level: Level | null = $state(null);
 	trace_id: string | null = $state(null);
 
@@ -39,6 +40,7 @@ export class ArboretumManager {
 					service_name: this.service_name!,
 					target: this.target!,
 					message: this.message!,
+					q: this.q!,
 					level: this.level!,
 					trace_id: this.trace_id!
 				});
@@ -48,6 +50,7 @@ export class ArboretumManager {
 					service_name: this.service_name!,
 					target: this.target!,
 					message: this.message!,
+					q: this.q!,
 					level: this.level!,
 					trace_id: this.trace_id!
 				});

@@ -79,6 +79,7 @@ export interface GetRecordParams {
 	target?: string;
 	level?: string;
 	message?: string;
+	q?: string;
 	since?: string;
 	cursor?: string;
 	until?: string;
@@ -100,6 +101,7 @@ export class ArboretumClient {
 		if (params.target) queryParams.append('target', params.target);
 		if (params.level) queryParams.append('level', params.level);
 		if (params.message) queryParams.append('message', params.message);
+		if (params.q) queryParams.append('q', params.q);
 		if (params.since) queryParams.append('since', params.since);
 		if (params.cursor) queryParams.append('cursor', params.cursor);
 		if (params.until) queryParams.append('until', params.until);

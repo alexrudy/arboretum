@@ -664,3 +664,45 @@ async fn test_invalid_cursor_is_rejected() {
     .unwrap();
     assert_eq!(response.status(), 400);
 }
+
+#[tokio::test]
+async fn test_q_searches_text_and_attributes() {
+    let port = get_available_port();
+    let _server = start_test_server(port).await;
+    sleep(Duration::from_millis(100)).await;
+    let client = reqwest::Client::new();
+
+    post(&client, port, "/v1/logs", log_request(1000, "Connection reset by peer")).await;
+    post(&client, port, "/v1/logs", log_request(2000, "all fine")).await;
+    post(&client, port, "/v1/traces", span_request(7, 3000)).await;
+
+    let page = records(&client, port, "q=reset").await;
+    assert_eq!(names(&page), ["Connection reset by peer"]);
+
+    // Several terms are ANDed, and a match in one table doesn't hide the others.
+    let page = records(&client, port, "q=-reset%20-span-7").await;
+    assert_eq!(names(&page), ["all fine"]);
+
+    // Searching composes with the cursor.
+    let page = records(&client, port, "q=fine").await;
+    let cursor = page["cursor"].as_str().unwrap().to_string();
+    post(&client, port, "/v1/logs", log_request(3000, "fine again")).await;
+    let page = records(&client, port, &format!("q=fine&cursor={cursor}")).await;
+    assert_eq!(names(&page), ["fine again"]);
+}
+
+#[tokio::test]
+async fn test_invalid_q_is_rejected_with_position() {
+    let port = get_available_port();
+    let _server = start_test_server(port).await;
+    sleep(Duration::from_millis(100)).await;
+
+    let response = reqwest::get(format!(
+        "http://127.0.0.1:{port}/api/v1/records?q=ok%20http.status:%3E%3Dabc"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 400);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("at character 3"), "{body}");
+}

@@ -4,6 +4,7 @@ use crate::db::{
 };
 use crate::level::Level;
 use crate::otlp::{convert_otlp_logs, convert_otlp_traces};
+use crate::query::Query as SearchQuery;
 use axum::{
     Json,
     extract::{Query, State},
@@ -234,6 +235,8 @@ pub struct RecordQueryParams {
     pub until: Option<i64>,
     /// Return only records stored after this cursor, from a previous response.
     pub cursor: Option<String>,
+    /// A search expression; see [`crate::query`] for the syntax.
+    pub q: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,6 +320,13 @@ pub async fn query_records(
         message: params.message,
         span_id: params.span_id,
         trace_id: params.trace_id,
+        query: params
+            .q
+            .as_deref()
+            .map(SearchQuery::parse)
+            .transpose()
+            .map_err(|e| AppError::BadRequest(format!("Invalid query: {e}")))?
+            .filter(|q| !q.is_empty()),
     };
     let after = params
         .cursor
