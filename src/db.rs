@@ -5,6 +5,77 @@ use std::sync::Arc;
 use tokio_rusqlite::Connection as AsyncConnection;
 use tokio_rusqlite::rusqlite::{Connection, Result as SqliteResult, params};
 
+/// A record together with the row identity the database assigned to it.
+///
+/// Derefs to the record, so callers that only care about the fields can ignore
+/// the wrapper.
+#[derive(Debug, Clone)]
+pub struct Stored<T> {
+    /// Autoincrement row id; strictly increases in insertion order within a table.
+    pub id: i64,
+    /// Wall-clock time (ns) at which this server stored the row.
+    pub created_at: i64,
+    pub record: T,
+}
+
+impl<T> std::ops::Deref for Stored<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.record
+    }
+}
+
+/// A position in the stream of stored records: the highest row id already seen
+/// in each table. Rows are only ever appended with increasing ids, so asking for
+/// everything past a cursor can't skip or repeat a record, whatever its own
+/// timestamps say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecordCursor {
+    pub logs: i64,
+    pub spans: i64,
+    pub events: i64,
+}
+
+impl RecordCursor {
+    /// The cursor that is at least as far along as both `self` and `other`.
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            logs: self.logs.max(other.logs),
+            spans: self.spans.max(other.spans),
+            events: self.events.max(other.events),
+        }
+    }
+}
+
+impl std::fmt::Display for RecordCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.logs, self.spans, self.events)
+    }
+}
+
+impl std::str::FromStr for RecordCursor {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut parts = s.split('.').map(|p| {
+            p.parse::<i64>()
+                .ok()
+                .filter(|id| *id >= 0)
+                .ok_or_else(|| format!("invalid cursor {s:?}"))
+        });
+        let cursor = Self {
+            logs: parts.next().ok_or("empty cursor")??,
+            spans: parts.next().ok_or_else(|| format!("invalid cursor {s:?}"))??,
+            events: parts.next().ok_or_else(|| format!("invalid cursor {s:?}"))??,
+        };
+        if parts.next().is_some() {
+            return Err(format!("invalid cursor {s:?}"));
+        }
+        Ok(cursor)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Database {
     conn: Arc<AsyncConnection>,
@@ -253,10 +324,10 @@ impl Database {
     pub async fn query_logs(
         &self,
         filter: LogFilter,
-    ) -> Result<Vec<LogRecord>, tokio_rusqlite::Error> {
+    ) -> Result<Vec<Stored<LogRecord>>, tokio_rusqlite::Error> {
         let conn = Arc::clone(&self.conn);
         conn.call(move |conn| {
-            let mut query = String::from("SELECT id, timestamp, service_name, level, target, message, span_id, trace_id, attributes FROM logs WHERE 1=1");
+            let mut query = String::from("SELECT id, timestamp, service_name, level, target, message, span_id, trace_id, attributes, created_at FROM logs WHERE 1=1");
             let mut params: Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>> = Vec::new();
 
             filter.cursor.filter_logs(&mut query, &mut params);
@@ -268,26 +339,34 @@ impl Database {
                 params.push(Box::new(span_id.clone()));
             }
 
-            query.push_str(" ORDER BY timestamp ASC");
+            let newest_first = filter.cursor.order_and_limit(&mut query, &mut params, " ORDER BY timestamp ASC");
 
             let param_refs: Vec<&dyn tokio_rusqlite::rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
 
             let mut stmt = conn.prepare(&query)?;
-            let logs = stmt
+            let mut logs = stmt
                 .query_map(param_refs.as_slice(), |row| {
                     let level_int: Option<i32> = row.get(3)?;
-                    Ok(LogRecord {
-                        timestamp: row.get(1)?,
-                        service_name: row.get(2)?,
-                        level: level_int.and_then(Level::from_int),
-                        target: row.get(4)?,
-                        message: row.get(5)?,
-                        span_id: row.get(6)?,
-                        trace_id: row.get(7)?,
-                        attributes: row.get(8)?,
+                    Ok(Stored {
+                        id: row.get(0)?,
+                        created_at: row.get(9)?,
+                        record: LogRecord {
+                            timestamp: row.get(1)?,
+                            service_name: row.get(2)?,
+                            level: level_int.and_then(Level::from_int),
+                            target: row.get(4)?,
+                            message: row.get(5)?,
+                            span_id: row.get(6)?,
+                            trace_id: row.get(7)?,
+                            attributes: row.get(8)?,
+                        },
                     })
                 })?
                 .collect::<SqliteResult<Vec<_>>>()?;
+
+            if newest_first {
+                logs.reverse();
+            }
 
             Ok(logs)
         })
@@ -297,10 +376,11 @@ impl Database {
     pub async fn query_spans(
         &self,
         filter: SpanFilter,
-    ) -> Result<Vec<SpanRecord>, tokio_rusqlite::Error> {
+    ) -> Result<Vec<Stored<SpanRecord>>, tokio_rusqlite::Error> {
         let conn = Arc::clone(&self.conn);
+        let resume = filter.cursor.after_id.is_some();
         let initial_spans = conn.call(move |conn| {
-            let mut query = String::from("SELECT trace_id, span_id, parent_span_id, service_name, name, kind, start_time, end_time, level, target, attributes, events, status FROM spans WHERE 1=1");
+            let mut query = String::from("SELECT trace_id, span_id, parent_span_id, service_name, name, kind, start_time, end_time, level, target, attributes, events, status, id, created_at FROM spans WHERE 1=1");
             let mut params: Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>> = Vec::new();
 
             filter.cursor.filter_spans(&mut query, &mut params);
@@ -317,43 +397,58 @@ impl Database {
                 params.push(Box::new(trace_id.clone()));
             }
 
-            query.push_str(" ORDER BY start_time ASC");
+            let newest_first = filter.cursor.order_and_limit(&mut query, &mut params, " ORDER BY start_time ASC");
 
             let param_refs: Vec<&dyn tokio_rusqlite::rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
 
             let mut stmt = conn.prepare(&query)?;
-            let spans = stmt
+            let mut spans = stmt
                 .query_map(param_refs.as_slice(), |row| {
                     let level_int: Option<i32> = row.get(8)?;
-                    Ok(SpanRecord {
-                        trace_id: row.get(0)?,
-                        span_id: row.get(1)?,
-                        parent_span_id: row.get(2)?,
-                        service_name: row.get(3)?,
-                        name: row.get(4)?,
-                        kind: row.get(5)?,
-                        start_time: row.get(6)?,
-                        end_time: row.get(7)?,
-                        level: level_int.and_then(Level::from_int),
-                        target: row.get(9)?,
-                        attributes: row.get(10)?,
-                        events: row.get(11)?,
-                        status: row.get(12)?,
+                    Ok(Stored {
+                        id: row.get(13)?,
+                        created_at: row.get(14)?,
+                        record: SpanRecord {
+                            trace_id: row.get(0)?,
+                            span_id: row.get(1)?,
+                            parent_span_id: row.get(2)?,
+                            service_name: row.get(3)?,
+                            name: row.get(4)?,
+                            kind: row.get(5)?,
+                            start_time: row.get(6)?,
+                            end_time: row.get(7)?,
+                            level: level_int.and_then(Level::from_int),
+                            target: row.get(9)?,
+                            attributes: row.get(10)?,
+                            events: row.get(11)?,
+                            status: row.get(12)?,
+                        },
                     })
                 })?
                 .collect::<SqliteResult<Vec<_>>>()?;
 
+            if newest_first {
+                spans.reverse();
+            }
+
             Ok(spans)
         })
         .await?;
+
+        if resume {
+            // Resuming from a cursor returns exactly the rows stored since, in
+            // order. Pulling in already-delivered descendants would repeat
+            // records the caller has seen and that the cursor can't account for.
+            return Ok(initial_spans);
+        }
 
         self.get_spans_with_children(initial_spans).await
     }
 
     async fn get_spans_with_children(
         &self,
-        spans: Vec<SpanRecord>,
-    ) -> Result<Vec<SpanRecord>, tokio_rusqlite::Error> {
+        spans: Vec<Stored<SpanRecord>>,
+    ) -> Result<Vec<Stored<SpanRecord>>, tokio_rusqlite::Error> {
         let mut result = Vec::new();
         let mut to_process = spans;
 
@@ -370,7 +465,7 @@ impl Database {
             to_process = conn.call(move |conn| {
                 let placeholders = current_span_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
                 let query = format!(
-                    "SELECT trace_id, span_id, parent_span_id, service_name, name, kind, start_time, end_time, level, target, attributes, events, status FROM spans WHERE parent_span_id IN ({})",
+                    "SELECT trace_id, span_id, parent_span_id, service_name, name, kind, start_time, end_time, level, target, attributes, events, status, id, created_at FROM spans WHERE parent_span_id IN ({})",
                     placeholders
                 );
 
@@ -380,20 +475,24 @@ impl Database {
                 let children = stmt
                     .query_map(params.as_slice(), |row| {
                         let level_int: Option<i32> = row.get(8)?;
-                        Ok(SpanRecord {
-                            trace_id: row.get(0)?,
-                            span_id: row.get(1)?,
-                            parent_span_id: row.get(2)?,
-                            service_name: row.get(3)?,
-                            name: row.get(4)?,
-                            kind: row.get(5)?,
-                            start_time: row.get(6)?,
-                            end_time: row.get(7)?,
-                            level: level_int.and_then(Level::from_int),
-                            target: row.get(9)?,
-                            attributes: row.get(10)?,
-                            events: row.get(11)?,
-                            status: row.get(12)?,
+                        Ok(Stored {
+                            id: row.get(13)?,
+                            created_at: row.get(14)?,
+                            record: SpanRecord {
+                                trace_id: row.get(0)?,
+                                span_id: row.get(1)?,
+                                parent_span_id: row.get(2)?,
+                                service_name: row.get(3)?,
+                                name: row.get(4)?,
+                                kind: row.get(5)?,
+                                start_time: row.get(6)?,
+                                end_time: row.get(7)?,
+                                level: level_int.and_then(Level::from_int),
+                                target: row.get(9)?,
+                                attributes: row.get(10)?,
+                                events: row.get(11)?,
+                                status: row.get(12)?,
+                            },
                         })
                     })?
                     .collect::<SqliteResult<Vec<_>>>()?;
@@ -409,10 +508,10 @@ impl Database {
     pub async fn query_span_events(
         &self,
         filter: SpanEventFilter,
-    ) -> Result<Vec<SpanEventRecord>, tokio_rusqlite::Error> {
+    ) -> Result<Vec<Stored<SpanEventRecord>>, tokio_rusqlite::Error> {
         let conn = Arc::clone(&self.conn);
         conn.call(move |conn| {
-            let mut query = String::from("SELECT span_id, trace_id, service_name, name, timestamp, level, target, attributes FROM span_events WHERE 1=1");
+            let mut query = String::from("SELECT span_id, trace_id, service_name, name, timestamp, level, target, attributes, id, created_at FROM span_events WHERE 1=1");
             let mut params: Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>> = Vec::new();
 
             filter.cursor.filter_events(&mut query, &mut params);
@@ -427,26 +526,34 @@ impl Database {
                 params.push(Box::new(trace_id.clone()));
             }
 
-            query.push_str(" ORDER BY timestamp ASC");
+            let newest_first = filter.cursor.order_and_limit(&mut query, &mut params, " ORDER BY timestamp ASC");
 
             let param_refs: Vec<&dyn tokio_rusqlite::rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
 
             let mut stmt = conn.prepare(&query)?;
-            let events = stmt
+            let mut events = stmt
                 .query_map(param_refs.as_slice(), |row| {
                     let level_int: Option<i32> = row.get(5)?;
-                    Ok(SpanEventRecord {
-                        span_id: row.get(0)?,
-                        trace_id: row.get(1)?,
-                        service_name: row.get(2)?,
-                        name: row.get(3)?,
-                        timestamp: row.get(4)?,
-                        level: level_int.and_then(Level::from_int),
-                        target: row.get(6)?,
-                        attributes: row.get(7)?,
+                    Ok(Stored {
+                        id: row.get(8)?,
+                        created_at: row.get(9)?,
+                        record: SpanEventRecord {
+                            span_id: row.get(0)?,
+                            trace_id: row.get(1)?,
+                            service_name: row.get(2)?,
+                            name: row.get(3)?,
+                            timestamp: row.get(4)?,
+                            level: level_int.and_then(Level::from_int),
+                            target: row.get(6)?,
+                            attributes: row.get(7)?,
+                        },
                     })
                 })?
                 .collect::<SqliteResult<Vec<_>>>()?;
+
+            if newest_first {
+                events.reverse();
+            }
 
             Ok(events)
         })
@@ -498,6 +605,32 @@ impl Database {
             )?;
 
             Ok(())
+        })
+        .await
+    }
+
+    /// The cursor positioned after every row currently stored.
+    pub async fn latest_cursor(&self) -> Result<RecordCursor, tokio_rusqlite::Error> {
+        let conn = Arc::clone(&self.conn);
+        conn.call(move |conn| {
+            let max_id = |table: &str| -> SqliteResult<i64> {
+                // AUTOINCREMENT ids are never reused, so sqlite_sequence is the
+                // high-water mark even after cleanup deletes the newest rows.
+                let seq: Option<i64> = conn
+                    .query_row(
+                        "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+                        params![table],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                Ok(seq.unwrap_or(0))
+            };
+
+            Ok(RecordCursor {
+                logs: max_id("logs")?,
+                spans: max_id("spans")?,
+                events: max_id("span_events")?,
+            })
         })
         .await
     }
@@ -594,9 +727,51 @@ pub struct CursorFilter {
     pub lookback_seconds: Option<i64>,
     pub since: Option<i64>,
     pub until: Option<i64>,
+    /// Only rows with an id greater than this (rows stored after a cursor).
+    pub after_id: Option<i64>,
+    /// Maximum number of rows to return. With `after_id`, these are the oldest
+    /// rows past it, oldest first. Without it, they are the newest rows.
+    /// Either way the result is ordered oldest first.
+    pub limit: Option<i64>,
 }
 
 impl CursorFilter {
+    /// Appends the ordering and limit for a query. Returns true when rows come
+    /// back newest-first and the caller must reverse them.
+    fn order_and_limit(
+        &self,
+        query: &mut String,
+        params: &mut Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>>,
+        default_order: &str,
+    ) -> bool {
+        match (self.limit, self.after_id) {
+            (None, _) => {
+                query.push_str(default_order);
+                false
+            }
+            (Some(limit), after) => {
+                query.push_str(if after.is_some() {
+                    " ORDER BY id ASC LIMIT ?"
+                } else {
+                    " ORDER BY id DESC LIMIT ?"
+                });
+                params.push(Box::new(limit));
+                after.is_none()
+            }
+        }
+    }
+
+    fn filter_after_id(
+        &self,
+        query: &mut String,
+        params: &mut Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>>,
+    ) {
+        if let Some(after_id) = self.after_id {
+            query.push_str(" AND id > ?");
+            params.push(Box::new(after_id));
+        }
+    }
+
     pub fn filter_events(
         &self,
         query: &mut String,
@@ -618,6 +793,8 @@ impl CursorFilter {
         query: &mut String,
         params: &mut Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>>,
     ) {
+        self.filter_after_id(query, params);
+
         // Timestamp-based filtering
         if let Some(lookback) = self.lookback_seconds {
             tracing::debug!(%lookback, "Applying lookback filter");
@@ -646,6 +823,8 @@ impl CursorFilter {
         query: &mut String,
         params: &mut Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>>,
     ) {
+        self.filter_after_id(query, params);
+
         // Timestamp-based filtering
         if let Some(lookback) = self.lookback_seconds {
             tracing::debug!(%lookback, "Applying lookback filter");
@@ -1033,5 +1212,27 @@ mod tests {
         assert_eq!(spans[0].name, "second_insert");
         assert_eq!(spans[0].start_time, 2000);
         assert_eq!(spans[0].level, Some(Level::Warn));
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_round_trips() {
+        let cursor = RecordCursor {
+            logs: 12,
+            spans: 0,
+            events: 345,
+        };
+        assert_eq!(cursor.to_string().parse::<RecordCursor>(), Ok(cursor));
+    }
+
+    #[test]
+    fn cursor_rejects_malformed_input() {
+        for bad in ["", "1", "1.2", "1.2.3.4", "a.b.c", "1.-2.3", "1..3"] {
+            assert!(bad.parse::<RecordCursor>().is_err(), "{bad:?}");
+        }
     }
 }

@@ -50,6 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Command::Tui { url }) => {
             // For TUI, we don't want tracing output to interfere
             arboretum::tui::run(url).await?;
+            return Ok(());
         }
         Some(Command::Serve { systemd: false }) | None => {}
         Some(Command::Serve { systemd: true }) => {

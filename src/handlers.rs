@@ -1,6 +1,6 @@
 use crate::db::{
-    CommonFilters, CursorFilter, Database, LogFilter, LogRecord, SpanEventFilter, SpanEventRecord,
-    SpanFilter, SpanRecord,
+    CommonFilters, CursorFilter, Database, LogFilter, LogRecord, RecordCursor, SpanEventFilter,
+    SpanEventRecord, SpanFilter, SpanRecord, Stored,
 };
 use crate::level::Level;
 use crate::otlp::{convert_otlp_logs, convert_otlp_traces};
@@ -14,29 +14,28 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
 /// Paginated response wrapper
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaginatedResponse {
     /// Records in this page
     pub records: Vec<RecordResponse>,
-    /// Cursor for next page (if available)
-    pub since: Option<i64>,
+    /// Opaque cursor. Pass it back as `cursor` to get the records stored after
+    /// this page.
+    pub cursor: String,
 }
 
 impl PaginatedResponse {
-    fn from_records(mut records: Vec<RecordResponse>, max_records: usize) -> Self {
-        records.truncate(max_records);
-        let since = records.iter().map(|r| r.timestamp()).max();
-
-        if records.is_empty() {
-            warn!("No records to include");
-        } else {
-            debug!(cursor=%since.unwrap(), "fetched {} records", records.len());
+    fn new(records: Vec<RecordResponse>, cursor: RecordCursor) -> Self {
+        if !records.is_empty() {
+            debug!(%cursor, "fetched {} records", records.len());
         }
 
-        Self { records, since }
+        Self {
+            records,
+            cursor: cursor.to_string(),
+        }
     }
 }
 
@@ -109,6 +108,8 @@ pub async fn export_traces(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogResponse {
+    /// Row id, unique among logs. Identifies a log even when others share its timestamp.
+    pub id: i64,
     pub timestamp: i64,
     pub service_name: Option<String>,
     pub level: Option<Level>,
@@ -119,9 +120,12 @@ pub struct LogResponse {
     pub attributes: Option<serde_json::Value>,
 }
 
-impl From<LogRecord> for LogResponse {
-    fn from(log: LogRecord) -> Self {
+impl From<Stored<LogRecord>> for LogResponse {
+    fn from(stored: Stored<LogRecord>) -> Self {
+        let id = stored.id;
+        let log = stored.record;
         Self {
+            id,
             timestamp: log.timestamp,
             service_name: log.service_name,
             level: log.level,
@@ -175,6 +179,8 @@ impl From<SpanRecord> for SpanResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpanEventResponse {
+    /// Row id, unique among span events.
+    pub id: i64,
     pub timestamp: i64,
     pub span_id: String,
     pub trace_id: String,
@@ -185,9 +191,12 @@ pub struct SpanEventResponse {
     pub attributes: Option<serde_json::Value>,
 }
 
-impl From<SpanEventRecord> for SpanEventResponse {
-    fn from(event: SpanEventRecord) -> Self {
+impl From<Stored<SpanEventRecord>> for SpanEventResponse {
+    fn from(stored: Stored<SpanEventRecord>) -> Self {
+        let id = stored.id;
+        let event = stored.record;
         Self {
+            id,
             timestamp: event.timestamp,
             span_id: event.span_id,
             trace_id: event.trace_id,
@@ -223,6 +232,8 @@ pub struct RecordQueryParams {
     pub lookback: Option<i64>,
     pub since: Option<i64>,
     pub until: Option<i64>,
+    /// Return only records stored after this cursor, from a previous response.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,19 +262,17 @@ impl From<SpanEventResponse> for RecordResponse {
     }
 }
 
-/// A key for uniquely identifying and comparing records without allocations
+/// A key for uniquely identifying and ordering records without allocations
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum RecordKey<'a> {
     Log {
-        timestamp: i64,
-        trace_id: Option<&'a str>,
+        id: i64,
     },
     Span {
         span_id: &'a str,
     },
     Event {
-        span_id: &'a str,
-        timestamp: i64,
+        id: i64,
     },
 }
 
@@ -279,17 +288,11 @@ impl RecordResponse {
     /// Get a unique key for this record for deduplication and comparison
     fn record_key(&self) -> RecordKey<'_> {
         match self {
-            RecordResponse::Log(log) => RecordKey::Log {
-                timestamp: log.timestamp,
-                trace_id: log.trace_id.as_deref(),
-            },
+            RecordResponse::Log(log) => RecordKey::Log { id: log.id },
             RecordResponse::Span(span) => RecordKey::Span {
                 span_id: &span.span_id,
             },
-            RecordResponse::Event(event) => RecordKey::Event {
-                span_id: &event.span_id,
-                timestamp: event.timestamp,
-            },
+            RecordResponse::Event(event) => RecordKey::Event { id: event.id },
         }
     }
 
@@ -297,28 +300,6 @@ impl RecordResponse {
     pub fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         (self.timestamp(), self.record_key()).cmp(&(other.timestamp(), other.record_key()))
     }
-}
-
-/// Deduplicate a sorted vector of records in-place
-/// This is efficient because duplicates are adjacent after sorting
-fn deduplicate_records(records: &mut Vec<RecordResponse>) {
-    if records.is_empty() {
-        return;
-    }
-
-    let mut write_idx = 0;
-
-    for read_idx in 1..records.len() {
-        // Compare keys without allocating strings
-        if records[write_idx].record_key() != records[read_idx].record_key() {
-            write_idx += 1;
-            if write_idx != read_idx {
-                records[write_idx] = records[read_idx].clone();
-            }
-        }
-    }
-
-    records.truncate(write_idx + 1);
 }
 
 pub async fn query_records(
@@ -337,77 +318,161 @@ pub async fn query_records(
         span_id: params.span_id,
         trace_id: params.trace_id,
     };
-    let cursor = CursorFilter {
+    let after = params
+        .cursor
+        .as_deref()
+        .map(str::parse::<RecordCursor>)
+        .transpose()
+        .map_err(|msg| AppError::BadRequest(format!("Invalid cursor: {msg}")))?;
+
+    // Read the high-water mark before querying. A row stored after this point
+    // is either picked up by the queries below or has an id past the cursor we
+    // return, so it is delivered by the next request either way. Without a
+    // cursor it also keeps an empty table from resetting to the start.
+    let start = match after {
+        Some(after) => after,
+        None => state
+            .db
+            .latest_cursor()
+            .await
+            .map_err(|e| AppError::Internal(format!("Database error: {}", e)))?,
+    };
+
+    let limit = state.max_records_returned;
+    let cursor_for = |after_id: Option<i64>| CursorFilter {
         lookback_seconds: params.lookback,
         since: params.since,
         until: params.until,
+        after_id,
+        limit: Some(limit as i64),
     };
 
-    // Query logs
-    let log_filter = LogFilter {
-        common: common.clone(),
-        cursor: cursor.clone(),
-        span_id: None,
-    };
+    let db_err = |e: tokio_rusqlite::Error| AppError::Internal(format!("Database error: {}", e));
 
     let logs = state
         .db
-        .query_logs(log_filter)
+        .query_logs(LogFilter {
+            common: common.clone(),
+            cursor: cursor_for(after.map(|c| c.logs)),
+            span_id: None,
+        })
         .await
-        .map_err(|e| AppError::Internal(format!("Database error: {}", e)))?;
-    // Query spans
-    let span_filter = SpanFilter {
-        common: common.clone(),
-        cursor: cursor.clone(),
-        span_id: None,
-        trace_id: None,
-    };
+        .map_err(db_err)?;
 
     let spans = state
         .db
-        .query_spans(span_filter)
+        .query_spans(SpanFilter {
+            common: common.clone(),
+            cursor: cursor_for(after.map(|c| c.spans)),
+            span_id: None,
+            trace_id: None,
+        })
         .await
-        .map_err(|e| AppError::Internal(format!("Database error: {}", e)))?;
-
-    // Query span events
-    let event_filter = SpanEventFilter {
-        common: common.clone(),
-        cursor: cursor.clone(),
-        span_id: None,
-        trace_id: None,
-    };
+        .map_err(db_err)?;
 
     let events = state
         .db
-        .query_span_events(event_filter)
+        .query_span_events(SpanEventFilter {
+            common: common.clone(),
+            cursor: cursor_for(after.map(|c| c.events)),
+            span_id: None,
+            trace_id: None,
+        })
         .await
-        .map_err(|e| AppError::Internal(format!("Database error: {}", e)))?;
+        .map_err(db_err)?;
 
-    // Convert to unified response format
-    let mut records: Vec<RecordResponse> = Vec::new();
+    let (page, next) = select_page(logs, spans, events, limit, after.is_some());
 
-    records.extend(logs.into_iter().map(|log| LogResponse::from(log).into()));
-    records.extend(
-        spans
-            .into_iter()
-            .map(|span| SpanResponse::from(span).into()),
-    );
-    records.extend(
-        events
-            .into_iter()
-            .map(|event| SpanEventResponse::from(event).into()),
-    );
+    let mut records: Vec<RecordResponse> = page;
 
     // Sort by timestamp, then type, then unique key for stable ordering
     records.sort_by(|a, b| a.cmp(b));
 
-    // Deduplicate records (efficient on sorted data)
-    deduplicate_records(&mut records);
+    Ok(Json(PaginatedResponse::new(records, start.max(next))))
+}
 
-    Ok(Json(PaginatedResponse::from_records(
-        records,
-        state.max_records_returned,
-    )))
+/// Choose which stored rows make up one page, and how far that page advances
+/// the cursor.
+///
+/// Rows are merged across the three tables in the order they were stored. When
+/// resuming from a cursor the page is the oldest `limit` rows, so what is left
+/// over is still ahead of the returned cursor and arrives next time; because
+/// each table's rows are taken in id order, the returned cursor never steps
+/// past a row that was left out. For a first request the page is instead the
+/// newest `limit` rows, and anything older is skipped on purpose.
+fn select_page(
+    logs: Vec<Stored<LogRecord>>,
+    mut spans: Vec<Stored<SpanRecord>>,
+    events: Vec<Stored<SpanEventRecord>>,
+    limit: usize,
+    resuming: bool,
+) -> (Vec<RecordResponse>, RecordCursor) {
+    // Descendants pulled in by a first request arrive after the rows that
+    // matched (and may repeat a row that matched itself), so restore id order
+    // and drop repeats before merging.
+    spans.sort_by_key(|s| s.id);
+    spans.dedup_by_key(|s| s.id);
+
+    enum Row {
+        Log(Stored<LogRecord>),
+        Span(Stored<SpanRecord>),
+        Event(Stored<SpanEventRecord>),
+    }
+
+    let mut logs = logs.into_iter().peekable();
+    let mut spans = spans.into_iter().peekable();
+    let mut events = events.into_iter().peekable();
+
+    let mut merged: Vec<Row> = Vec::new();
+    loop {
+        let heads = [
+            logs.peek().map(|r| r.created_at),
+            spans.peek().map(|r| r.created_at),
+            events.peek().map(|r| r.created_at),
+        ];
+        let Some((which, _)) = heads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.map(|t| (i, t)))
+            .min_by_key(|(_, t)| *t)
+        else {
+            break;
+        };
+        merged.push(match which {
+            0 => Row::Log(logs.next().unwrap()),
+            1 => Row::Span(spans.next().unwrap()),
+            _ => Row::Event(events.next().unwrap()),
+        });
+    }
+
+    if merged.len() > limit {
+        if resuming {
+            merged.truncate(limit);
+        } else {
+            merged.drain(..merged.len() - limit);
+        }
+    }
+
+    let mut next = RecordCursor::default();
+    let mut records = Vec::with_capacity(merged.len());
+    for row in merged {
+        match row {
+            Row::Log(r) => {
+                next.logs = next.logs.max(r.id);
+                records.push(LogResponse::from(r).into());
+            }
+            Row::Span(r) => {
+                next.spans = next.spans.max(r.id);
+                records.push(SpanResponse::from(r.record).into());
+            }
+            Row::Event(r) => {
+                next.events = next.events.max(r.id);
+                records.push(SpanEventResponse::from(r).into());
+            }
+        }
+    }
+
+    (records, next)
 }
 
 #[derive(Debug)]
@@ -447,81 +512,13 @@ mod tests {
     }
 
     #[test]
-    fn test_deduplicate_records() {
-        use crate::level::Level;
-
-        // Create some duplicate records
-        let log1 = LogResponse {
-            timestamp: 100,
-            service_name: Some("test".to_string()),
-            level: Some(Level::Info),
-            target: Some("test".to_string()),
-            message: Some("msg1".to_string()),
-            span_id: None,
-            trace_id: Some("trace1".to_string()),
-            attributes: None,
-        };
-
-        let log2 = log1.clone(); // Duplicate
-
-        let span1 = SpanResponse {
-            timestamp: 100,
-            trace_id: "trace1".to_string(),
-            span_id: "span1".to_string(),
-            parent_span_id: None,
-            service_name: Some("test".to_string()),
-            name: "test_span".to_string(),
-            kind: None,
-            start_time: 100,
-            end_time: Some(200),
-            level: Some(Level::Info),
-            target: None,
-            attributes: None,
-            events: None,
-            status: None,
-        };
-
-        let span2 = span1.clone(); // Duplicate
-
-        let mut records = vec![
-            RecordResponse::Log(log1),
-            RecordResponse::Log(log2),
-            RecordResponse::Span(span1),
-            RecordResponse::Span(span2),
-        ];
-
-        // Sort first (deduplication requires sorted input)
-        records.sort_by(|a, b| a.cmp(b));
-
-        assert_eq!(records.len(), 4);
-
-        // Deduplicate
-        deduplicate_records(&mut records);
-
-        // Should have removed duplicates
-        assert_eq!(records.len(), 2);
-
-        // Verify we have one log and one span
-        let log_count = records
-            .iter()
-            .filter(|r| matches!(r, RecordResponse::Log(_)))
-            .count();
-        let span_count = records
-            .iter()
-            .filter(|r| matches!(r, RecordResponse::Span(_)))
-            .count();
-
-        assert_eq!(log_count, 1);
-        assert_eq!(span_count, 1);
-    }
-
-    #[test]
     fn test_record_sorting_with_same_timestamp() {
         use crate::level::Level;
 
         // Create records with the same timestamp but different types
         let log = LogResponse {
-            timestamp: 100,
+            id: 1,
+timestamp: 100,
             service_name: Some("test".to_string()),
             level: Some(Level::Info),
             target: None,
@@ -549,7 +546,8 @@ mod tests {
         };
 
         let event = SpanEventResponse {
-            timestamp: 100,
+            id: 2,
+timestamp: 100,
             span_id: "span1".to_string(),
             trace_id: "trace1".to_string(),
             service_name: Some("test".to_string()),

@@ -9,6 +9,7 @@ const config: { baseUrl: string } = { baseUrl: dev ? '' : '' };
 
 export interface LogRecord {
 	type: 'log';
+	id: number;
 	timestamp: number;
 	service_name: string | null;
 	level: Level | null;
@@ -45,6 +46,7 @@ export interface SpanRecord {
 
 export interface EventRecord {
 	type: 'event';
+	id: number;
 	timestamp: number;
 	span_id: string;
 	trace_id: string;
@@ -59,7 +61,7 @@ export type LogOrSpan = LogRecord | SpanRecord | EventRecord;
 
 export interface PaginatedResponse<T> {
 	records: T[];
-	since: string | null;
+	cursor: string;
 }
 
 export interface DatabaseStats {
@@ -78,6 +80,7 @@ export interface GetRecordParams {
 	level?: string;
 	message?: string;
 	since?: string;
+	cursor?: string;
 	until?: string;
 	lookback?: number;
 	span_id?: string;
@@ -98,6 +101,7 @@ export class ArboretumClient {
 		if (params.level) queryParams.append('level', params.level);
 		if (params.message) queryParams.append('message', params.message);
 		if (params.since) queryParams.append('since', params.since);
+		if (params.cursor) queryParams.append('cursor', params.cursor);
 		if (params.until) queryParams.append('until', params.until);
 		if (params.span_id) queryParams.append('span_id', params.span_id);
 		if (params.trace_id) queryParams.append('trace_id', params.trace_id);

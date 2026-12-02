@@ -35,7 +35,7 @@ export class ArboretumManager {
 
 			if (!replace && this.latest) {
 				response = await this.api.getRecords({
-					since: this.latest,
+					cursor: this.latest,
 					service_name: this.service_name!,
 					target: this.target!,
 					message: this.message!,
@@ -53,23 +53,16 @@ export class ArboretumManager {
 				});
 			}
 
-			if (!replace && response.records.length > 0 && this.records.length > 0) {
-				// Check if there are newer records than what we have
-				const latestTimestamp = response.records[response.records.length - 1].timestamp;
-				const currentLatestTimestamp = this.records
-					? this.records[this.records.length - 1].timestamp
-					: 0;
+			this.latest = response.cursor;
 
-				if (latestTimestamp > currentLatestTimestamp) {
-					// Find new records that we don't have yet
-					const newRecords = response.records.filter(
-						(newRec) => newRec.timestamp > currentLatestTimestamp
+			if (!replace && this.records.length > 0) {
+				// The cursor only returns records stored since the last request, but a
+				// span is stored when it ends, so it can start before records we
+				// already have. Keep the list in time order.
+				if (response.records.length > 0) {
+					this.records = [...this.records, ...response.records].sort(
+						(a, b) => a.timestamp - b.timestamp
 					);
-
-					if (newRecords.length > 0) {
-						this.records = [...this.records, ...newRecords];
-					}
-					console.log('New records found:', newRecords.length);
 				}
 			} else {
 				this.records = response.records;

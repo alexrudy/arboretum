@@ -8,10 +8,10 @@ export interface TreeNode {
 
 export function getRecordID(record: LogOrSpan): string {
 	if (record.type === 'log') {
-		return `log-${record.timestamp}`;
+		return `log-${record.id}`;
 	} else if (record.type === 'span') {
 		return `span-${record.span_id}`;
 	} else {
-		return `event-${record.timestamp}-${record.span_id}`;
+		return `event-${record.id}`;
 	}
 }

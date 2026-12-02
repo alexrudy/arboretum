@@ -36,15 +36,13 @@ trait RecordResponseExt {
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 enum RecordKey {
     Log {
-        timestamp: i64,
-        trace_id: Option<String>,
+        id: i64,
     },
     Span {
         span_id: String,
     },
     Event {
-        span_id: String,
-        timestamp: i64,
+        id: i64,
     },
 }
 
@@ -82,17 +80,11 @@ impl RecordResponseExt for RecordResponse {
 
     fn record_key(&self) -> RecordKey {
         match self {
-            RecordResponse::Log(log) => RecordKey::Log {
-                timestamp: log.timestamp,
-                trace_id: log.trace_id.clone(),
-            },
+            RecordResponse::Log(log) => RecordKey::Log { id: log.id },
             RecordResponse::Span(span) => RecordKey::Span {
                 span_id: span.span_id.clone(),
             },
-            RecordResponse::Event(event) => RecordKey::Event {
-                span_id: event.span_id.clone(),
-                timestamp: event.timestamp,
-            },
+            RecordResponse::Event(event) => RecordKey::Event { id: event.id },
         }
     }
 }
@@ -426,7 +418,7 @@ impl App {
 struct BackgroundPoller {
     base_url: String,
     state: Arc<RwLock<SharedState>>,
-    since: Option<i64>,
+    cursor: Option<String>,
     config: TuiConfig,
     client: Client,
 }
@@ -436,16 +428,16 @@ impl BackgroundPoller {
         Self {
             base_url,
             state,
-            since: None,
+            cursor: None,
             config,
             client: Client::new(),
         }
     }
 
     async fn poll_once(&mut self) -> Result<(), reqwest::Error> {
-        // Poll for new records using timestamp-based cursor
-        // Use lookback of 10 seconds to ensure we don't miss records during polling
-        let url = if let Some(cursor) = self.since.as_ref() {
+        // The first poll looks back a few seconds; later polls resume from the
+        // server's cursor, so nothing is missed or repeated.
+        let url = if let Some(cursor) = self.cursor.as_ref() {
             format!("{}/api/v1/records?cursor={}", self.base_url, cursor)
         } else {
             format!(
@@ -461,16 +453,8 @@ impl BackgroundPoller {
 
             tracing::debug!("fetched {} records", paginated.records.len());
 
-            // Filter to only records newer than what we've seen
-            let filtered: Vec<RecordResponse> = paginated
-                .records
-                .into_iter()
-                .filter(|r| self.since.is_none_or(|c| r.timestamp() > c))
-                .collect();
-
-            if paginated.since.is_some() {
-                self.since = paginated.since;
-            }
+            let filtered: Vec<RecordResponse> = paginated.records;
+            self.cursor = Some(paginated.cursor);
 
             if !filtered.is_empty() {
                 let mut state = self.state.write().await;
@@ -770,7 +754,8 @@ mod tests {
         let filter = RecordFilter::parse("my_module=warn");
 
         let log_warn = LogResponse {
-            timestamp: 0,
+            id: 1,
+timestamp: 0,
             service_name: None,
             level: Some(Level::Warn),
             target: Some("my_module::submodule".to_string()),
@@ -781,7 +766,8 @@ mod tests {
         };
 
         let log_info = LogResponse {
-            timestamp: 0,
+            id: 2,
+timestamp: 0,
             service_name: None,
             level: Some(Level::Info),
             target: Some("my_module::submodule".to_string()),
@@ -804,7 +790,8 @@ mod tests {
         let filter = RecordFilter::parse("warn");
 
         let log_error_no_target = LogResponse {
-            timestamp: 0,
+            id: 3,
+timestamp: 0,
             service_name: None,
             level: Some(Level::Error),
             target: None,
@@ -815,7 +802,8 @@ mod tests {
         };
 
         let log_info_no_target = LogResponse {
-            timestamp: 0,
+            id: 4,
+timestamp: 0,
             service_name: None,
             level: Some(Level::Info),
             target: None,
@@ -840,7 +828,8 @@ mod tests {
         let filter = RecordFilter::parse("my_module=debug,warn");
 
         let log_debug_my_module = LogResponse {
-            timestamp: 0,
+            id: 5,
+timestamp: 0,
             service_name: None,
             level: Some(Level::Debug),
             target: Some("my_module::test".to_string()),
@@ -851,7 +840,8 @@ mod tests {
         };
 
         let log_debug_other = LogResponse {
-            timestamp: 0,
+            id: 6,
+timestamp: 0,
             service_name: None,
             level: Some(Level::Debug),
             target: Some("other_module".to_string()),
@@ -878,7 +868,8 @@ mod tests {
         let filter1 = RecordFilter::parse("debug,my_module=error");
 
         let log = LogResponse {
-            timestamp: 0,
+            id: 7,
+timestamp: 0,
             service_name: None,
             level: Some(Level::Info),
             target: Some("my_module::test".to_string()),

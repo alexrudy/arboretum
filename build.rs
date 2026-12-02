@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         path.push("/bin".into());
         path.push("/usr/bin".into());
         path.push("/usr/local/bin".into());
+        path.push("/opt/homebrew/bin".into());
         if let Some(fnm_path) = fnm {
             if fnm_path.exists() {
                 path.push(fnm_path.into());

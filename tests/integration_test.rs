@@ -498,3 +498,169 @@ async fn test_record_response_shape() {
     assert!(event_json.contains("\"span_id\""));
     assert!(event_json.contains("\"trace_id\""));
 }
+
+fn log_request(time_unix_nano: u64, body: &str) -> Vec<u8> {
+    let request = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: None,
+            scope_logs: vec![ScopeLogs {
+                scope: None,
+                log_records: vec![LogRecord {
+                    time_unix_nano,
+                    severity_number: 9,
+                    body: Some(AnyValue {
+                        value: Some(OtelValue::StringValue(body.to_string())),
+                    }),
+                    ..Default::default()
+                }],
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    };
+    request.encode_to_vec()
+}
+
+fn span_request(span_id: u8, start: u64) -> Vec<u8> {
+    let request = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: None,
+            scope_spans: vec![ScopeSpans {
+                scope: None,
+                spans: vec![Span {
+                    trace_id: vec![1; 16],
+                    span_id: vec![span_id; 8],
+                    name: format!("span-{span_id}"),
+                    kind: 1,
+                    start_time_unix_nano: start,
+                    end_time_unix_nano: start + 10,
+                    ..Default::default()
+                }],
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    };
+    request.encode_to_vec()
+}
+
+async fn post(client: &reqwest::Client, port: u16, path: &str, body: Vec<u8>) {
+    let response = client
+        .post(format!("http://127.0.0.1:{port}{path}"))
+        .header("content-type", "application/x-protobuf")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+async fn records(client: &reqwest::Client, port: u16, query: &str) -> serde_json::Value {
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/api/v1/records?{query}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+fn names(page: &serde_json::Value) -> Vec<String> {
+    page["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            r["message"]
+                .as_str()
+                .or_else(|| r["name"].as_str())
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Resuming from a cursor returns everything stored since, even records whose
+/// own timestamps are older than ones already delivered or equal to each other.
+#[tokio::test]
+async fn test_cursor_delivers_late_and_simultaneous_records() {
+    let port = get_available_port();
+    let _server = start_test_server(port).await;
+    sleep(Duration::from_millis(100)).await;
+    let client = reqwest::Client::new();
+
+    post(&client, port, "/v1/logs", log_request(1000, "first")).await;
+    let page = records(&client, port, "").await;
+    assert_eq!(names(&page), ["first"]);
+    let cursor = page["cursor"].as_str().unwrap().to_string();
+
+    // Nothing new: empty page, same cursor.
+    let empty = records(&client, port, &format!("cursor={cursor}")).await;
+    assert!(names(&empty).is_empty());
+    assert_eq!(empty["cursor"], cursor.as_str());
+
+    // Two logs with the same timestamp as the last one, and a span that
+    // started before everything delivered so far (it was stored when it ended).
+    post(&client, port, "/v1/logs", log_request(1000, "same-a")).await;
+    post(&client, port, "/v1/logs", log_request(1000, "same-b")).await;
+    post(&client, port, "/v1/traces", span_request(7, 500)).await;
+
+    let page = records(&client, port, &format!("cursor={cursor}")).await;
+    let mut got = names(&page);
+    got.sort();
+    assert_eq!(got, ["same-a", "same-b", "span-7"]);
+
+    // Logs sharing a timestamp are told apart by id, which clients use as a key.
+    let mut ids: Vec<i64> = page["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["type"] == "log")
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 2);
+
+    // And nothing is repeated afterwards.
+    let cursor = page["cursor"].as_str().unwrap();
+    let empty = records(&client, port, &format!("cursor={cursor}")).await;
+    assert!(names(&empty).is_empty());
+}
+
+/// An initial request over an empty window still returns a cursor that only
+/// covers records stored afterwards.
+#[tokio::test]
+async fn test_cursor_from_empty_window_skips_old_records() {
+    let port = get_available_port();
+    let _server = start_test_server(port).await;
+    sleep(Duration::from_millis(100)).await;
+    let client = reqwest::Client::new();
+
+    // Old by timestamp, so a lookback window excludes it.
+    post(&client, port, "/v1/logs", log_request(1000, "old")).await;
+    let page = records(&client, port, "lookback=10").await;
+    assert!(names(&page).is_empty());
+    let cursor = page["cursor"].as_str().unwrap().to_string();
+
+    let page = records(&client, port, &format!("cursor={cursor}&lookback=10")).await;
+    assert!(names(&page).is_empty());
+
+    post(&client, port, "/v1/logs", log_request(2000, "new")).await;
+    let page = records(&client, port, &format!("cursor={cursor}")).await;
+    assert_eq!(names(&page), ["new"]);
+}
+
+#[tokio::test]
+async fn test_invalid_cursor_is_rejected() {
+    let port = get_available_port();
+    let _server = start_test_server(port).await;
+    sleep(Duration::from_millis(100)).await;
+
+    let response = reqwest::get(format!(
+        "http://127.0.0.1:{port}/api/v1/records?cursor=nonsense"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 400);
+}
