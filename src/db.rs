@@ -136,8 +136,12 @@ impl std::str::FromStr for RecordCursor {
         });
         let cursor = Self {
             logs: parts.next().ok_or("empty cursor")??,
-            spans: parts.next().ok_or_else(|| format!("invalid cursor {s:?}"))??,
-            events: parts.next().ok_or_else(|| format!("invalid cursor {s:?}"))??,
+            spans: parts
+                .next()
+                .ok_or_else(|| format!("invalid cursor {s:?}"))??,
+            events: parts
+                .next()
+                .ok_or_else(|| format!("invalid cursor {s:?}"))??,
         };
         if parts.next().is_some() {
             return Err(format!("invalid cursor {s:?}"));
@@ -1405,9 +1409,18 @@ mod search_tests {
     async fn sample() -> Database {
         let db = Database::in_memory().await.unwrap();
         for (message, attributes) in [
-            ("Connection reset by peer", Some(r#"{"http.status":502,"user.id":"u-42"}"#)),
-            ("request ok", Some(r#"{"http.status":200,"http.route":"/api/items"}"#)),
-            ("request failed", Some(r#"{"http.status":"500","http.route":"/health"}"#)),
+            (
+                "Connection reset by peer",
+                Some(r#"{"http.status":502,"user.id":"u-42"}"#),
+            ),
+            (
+                "request ok",
+                Some(r#"{"http.status":200,"http.route":"/api/items"}"#),
+            ),
+            (
+                "request failed",
+                Some(r#"{"http.status":"500","http.route":"/health"}"#),
+            ),
             ("plain 100% done_now", None),
         ] {
             db.insert_log(log(message, attributes)).await.unwrap();
@@ -1419,10 +1432,19 @@ mod search_tests {
     async fn free_text_is_case_insensitive_substring() {
         let db = sample().await;
         assert_eq!(search(&db, "reset").await, ["Connection reset by peer"]);
-        assert_eq!(search(&db, "CONNECTION").await, ["Connection reset by peer"]);
+        assert_eq!(
+            search(&db, "CONNECTION").await,
+            ["Connection reset by peer"]
+        );
         assert_eq!(search(&db, "nnectio").await, ["Connection reset by peer"]);
-        assert_eq!(search(&db, r#""reset by""#).await, ["Connection reset by peer"]);
-        assert_eq!(search(&db, "reset peer").await, ["Connection reset by peer"]);
+        assert_eq!(
+            search(&db, r#""reset by""#).await,
+            ["Connection reset by peer"]
+        );
+        assert_eq!(
+            search(&db, "reset peer").await,
+            ["Connection reset by peer"]
+        );
         assert!(search(&db, r#""peer reset""#).await.is_empty());
     }
 
@@ -1449,7 +1471,10 @@ mod search_tests {
     #[tokio::test]
     async fn attribute_fields() {
         let db = sample().await;
-        assert_eq!(search(&db, "http.status:502").await, ["Connection reset by peer"]);
+        assert_eq!(
+            search(&db, "http.status:502").await,
+            ["Connection reset by peer"]
+        );
         assert_eq!(search(&db, "http.status:500").await, ["request failed"]);
         // Numeric comparison only looks at real numbers: the string "500" is not one.
         assert_eq!(
@@ -1468,12 +1493,13 @@ mod search_tests {
         let db = sample().await;
         assert_eq!(
             search(&db, "-http.status:200").await,
-            ["Connection reset by peer", "plain 100% done_now", "request failed"]
+            [
+                "Connection reset by peer",
+                "plain 100% done_now",
+                "request failed"
+            ]
         );
-        assert_eq!(
-            search(&db, "request -failed").await,
-            ["request ok"]
-        );
+        assert_eq!(search(&db, "request -failed").await, ["request ok"]);
         assert_eq!(search(&db, "-user.id:*").await.len(), 3);
     }
 
@@ -1483,7 +1509,10 @@ mod search_tests {
         assert_eq!(search(&db, "service:svc level:info").await.len(), 4);
         assert!(search(&db, "service:other").await.is_empty());
         assert_eq!(search(&db, "level:>=warn").await.len(), 0);
-        assert_eq!(search(&db, "level:>=info request http.status:200").await, ["request ok"]);
+        assert_eq!(
+            search(&db, "level:>=info request http.status:200").await,
+            ["request ok"]
+        );
     }
 
     #[tokio::test]

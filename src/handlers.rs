@@ -268,15 +268,9 @@ impl From<SpanEventResponse> for RecordResponse {
 /// A key for uniquely identifying and ordering records without allocations
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum RecordKey<'a> {
-    Log {
-        id: i64,
-    },
-    Span {
-        span_id: &'a str,
-    },
-    Event {
-        id: i64,
-    },
+    Log { id: i64 },
+    Span { span_id: &'a str },
+    Event { id: i64 },
 }
 
 impl RecordResponse {
@@ -300,7 +294,7 @@ impl RecordResponse {
     }
 
     /// Compare two records for sorting (timestamp, then type, then unique key)
-    pub fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    pub fn chronological(&self, other: &Self) -> std::cmp::Ordering {
         (self.timestamp(), self.record_key()).cmp(&(other.timestamp(), other.record_key()))
     }
 }
@@ -396,7 +390,7 @@ pub async fn query_records(
     let mut records: Vec<RecordResponse> = page;
 
     // Sort by timestamp, then type, then unique key for stable ordering
-    records.sort_by(|a, b| a.cmp(b));
+    records.sort_by(|a, b| a.chronological(b));
 
     Ok(Json(PaginatedResponse::new(records, start.max(next))))
 }
@@ -528,7 +522,7 @@ mod tests {
         // Create records with the same timestamp but different types
         let log = LogResponse {
             id: 1,
-timestamp: 100,
+            timestamp: 100,
             service_name: Some("test".to_string()),
             level: Some(Level::Info),
             target: None,
@@ -557,7 +551,7 @@ timestamp: 100,
 
         let event = SpanEventResponse {
             id: 2,
-timestamp: 100,
+            timestamp: 100,
             span_id: "span1".to_string(),
             trace_id: "trace1".to_string(),
             service_name: Some("test".to_string()),
@@ -567,14 +561,14 @@ timestamp: 100,
             attributes: None,
         };
 
-        let mut records = vec![
+        let mut records = [
             RecordResponse::Event(event),
             RecordResponse::Span(span),
             RecordResponse::Log(log),
         ];
 
         // Sort by cmp which includes timestamp, type discriminator, and unique key
-        records.sort_by(|a, b| a.cmp(b));
+        records.sort_by(|a, b| a.chronological(b));
 
         // Verify order: Log (0) < Span (1) < Event (2)
         assert!(matches!(records[0], RecordResponse::Log(_)));

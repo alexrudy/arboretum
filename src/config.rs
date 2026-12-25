@@ -124,16 +124,16 @@ impl Config {
             self.db_path = PathBuf::from(path);
         }
 
-        if let Ok(val) = std::env::var("ARBORETUM_MAX_RETENTION_SECONDS") {
-            if let Ok(parsed) = val.parse() {
-                self.max_retention_seconds = parsed;
-            }
+        if let Ok(val) = std::env::var("ARBORETUM_MAX_RETENTION_SECONDS")
+            && let Ok(parsed) = val.parse()
+        {
+            self.max_retention_seconds = parsed;
         }
 
-        if let Ok(val) = std::env::var("ARBORETUM_CLEANUP_INTERVAL_SECONDS") {
-            if let Ok(parsed) = val.parse() {
-                self.cleanup_interval_seconds = parsed;
-            }
+        if let Ok(val) = std::env::var("ARBORETUM_CLEANUP_INTERVAL_SECONDS")
+            && let Ok(parsed) = val.parse()
+        {
+            self.cleanup_interval_seconds = parsed;
         }
 
         if let Ok(val) = std::env::var("ARBORETUM_MAX_LOGS") {

@@ -1,28 +1,32 @@
-use std::{
-    ffi::{OsStr, OsString},
-    os::unix::ffi::OsStrExt,
-};
+use std::ffi::OsString;
 
 use npm_rs::*;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = {
-        let fnm =
-            std::env::home_dir().map(|home| home.join(".local/share/fnm/aliases/default/bin"));
+/// Directories to look for `npm` in when the environment's own `PATH` doesn't
+/// have it, such as when cargo is started from an editor.
+fn fallback_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> =
+        ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
 
-        let mut path: Vec<OsString> = Vec::new();
-        path.push("/bin".into());
-        path.push("/usr/bin".into());
-        path.push("/usr/local/bin".into());
-        path.push("/opt/homebrew/bin".into());
-        if let Some(fnm_path) = fnm {
-            if fnm_path.exists() {
-                path.push(fnm_path.into());
-            }
+    if let Some(home) = std::env::home_dir() {
+        let fnm = home.join(".local/share/fnm/aliases/default/bin");
+        if fnm.exists() {
+            dirs.push(fnm);
         }
+    }
 
-        path.join(OsStr::from_bytes(":".as_bytes()))
-    };
+    dirs
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The caller's `PATH` comes first, so the Node that CI or the user chose
+    // wins over whatever is installed system-wide.
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path: OsString =
+        std::env::join_paths(std::env::split_paths(&inherited).chain(fallback_dirs()))?;
 
     let exit_status = NpmEnv::default()
         .with_node_env(&NodeEnv::from_cargo_profile().unwrap_or_default())

@@ -334,7 +334,10 @@ fn compare(field: &Field, cmp: Cmp, value: &str, position: usize) -> Result<Test
             .parse::<f64>()
             .ok()
             .filter(|n| n.is_finite())
-            .map_or_else(|| err(position, format!("expected a number, got {value:?}")), Ok)?,
+            .map_or_else(
+                || err(position, format!("expected a number, got {value:?}")),
+                Ok,
+            )?,
     };
 
     Ok(Test::Compare(cmp, number))
@@ -359,12 +362,7 @@ fn attribute_path(name: &str) -> String {
 }
 
 impl Term {
-    fn condition(
-        &self,
-        source: SearchSource,
-        sql: &mut String,
-        params: &mut Vec<Box<dyn ToSql>>,
-    ) {
+    fn condition(&self, source: SearchSource, sql: &mut String, params: &mut Vec<Box<dyn ToSql>>) {
         match self {
             Term::Text(text) => {
                 let index = source.index();
@@ -456,8 +454,14 @@ mod tests {
 
     #[test]
     fn free_text_and_phrases() {
-        assert_eq!(parse("connection reset"), [text("connection"), text("reset")]);
-        assert_eq!(parse(r#"  "connection reset"  "#), [text("connection reset")]);
+        assert_eq!(
+            parse("connection reset"),
+            [text("connection"), text("reset")]
+        );
+        assert_eq!(
+            parse(r#"  "connection reset"  "#),
+            [text("connection reset")]
+        );
         assert_eq!(parse(r#""say \"hi\"""#), [text(r#"say "hi""#)]);
         assert!(parse("").is_empty());
         assert!(parse("   ").is_empty());
@@ -487,10 +491,7 @@ mod tests {
             parse("http.status:>=500"),
             [field("http.status", Test::Compare(Cmp::Ge, 500.0))]
         );
-        assert_eq!(
-            parse("a:<-1.5"),
-            [field("a", Test::Compare(Cmp::Lt, -1.5))]
-        );
+        assert_eq!(parse("a:<-1.5"), [field("a", Test::Compare(Cmp::Lt, -1.5))]);
         assert_eq!(
             parse("route:/api/*"),
             [field("route", Test::Prefix("/api/".into()))]
@@ -528,7 +529,10 @@ mod tests {
                 _ => unreachable!(),
             })
             .collect();
-        assert_eq!(fields[0], (Field::Builtin(Builtin::Service), Test::Equals("api".into())));
+        assert_eq!(
+            fields[0],
+            (Field::Builtin(Builtin::Service), Test::Equals("api".into()))
+        );
         assert_eq!(
             fields[1],
             (

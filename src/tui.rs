@@ -35,15 +35,9 @@ trait RecordResponseExt {
 /// Unique key for deduplicating records
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 enum RecordKey {
-    Log {
-        id: i64,
-    },
-    Span {
-        span_id: String,
-    },
-    Event {
-        id: i64,
-    },
+    Log { id: i64 },
+    Span { span_id: String },
+    Event { id: i64 },
 }
 
 impl RecordResponseExt for RecordResponse {
@@ -89,8 +83,8 @@ impl RecordResponseExt for RecordResponse {
     }
 }
 
-const PREFIXES: [&'static str; 2] = ["code.", ""];
-const ATTRS: [&'static str; 4] = ["idle_ns", "busy_ns", "target", "level"];
+const PREFIXES: [&str; 2] = ["code.", ""];
+const ATTRS: [&str; 4] = ["idle_ns", "busy_ns", "target", "level"];
 
 fn match_attr(key: &str) -> bool {
     ATTRS.contains(&key) || PREFIXES.iter().any(|prefix| key.starts_with(prefix))
@@ -110,16 +104,16 @@ impl FilterDirective {
         match self {
             FilterDirective::Target { prefix, level } => {
                 // Only matches if target starts with prefix
-                if let Some(target_str) = target {
-                    if target_str.starts_with(prefix) {
-                        return Some(record_level.map_or(false, |lvl| lvl >= *level));
-                    }
+                if let Some(target_str) = target
+                    && target_str.starts_with(prefix)
+                {
+                    return Some(record_level.is_some_and(|lvl| lvl >= *level));
                 }
                 None // Doesn't match this target
             }
             FilterDirective::Global { level } => {
                 // Matches all records
-                Some(record_level.map_or(false, |lvl| lvl >= *level))
+                Some(record_level.is_some_and(|lvl| lvl >= *level))
             }
         }
     }
@@ -218,19 +212,19 @@ fn format_record(record: &RecordResponse) -> Line<'static> {
                 spans.push(Span::raw(message.clone()));
             }
 
-            if let Some(attrs) = &log.attributes {
-                if let Some(obj) = attrs.as_object() {
-                    let filtered: Vec<String> = obj
-                        .iter()
-                        .filter(|(k, _)| !match_attr(k))
-                        .map(|(k, v)| format!("{}={}", k, v))
-                        .collect();
-                    if !filtered.is_empty() {
-                        spans.push(Span::styled(
-                            format!(" {}", filtered.join(" ")),
-                            Style::default().fg(Color::Gray),
-                        ));
-                    }
+            if let Some(attrs) = &log.attributes
+                && let Some(obj) = attrs.as_object()
+            {
+                let filtered: Vec<String> = obj
+                    .iter()
+                    .filter(|(k, _)| !match_attr(k))
+                    .map(|(k, v)| format!("{}={}", k, v))
+                    .collect();
+                if !filtered.is_empty() {
+                    spans.push(Span::styled(
+                        format!(" {}", filtered.join(" ")),
+                        Style::default().fg(Color::Gray),
+                    ));
                 }
             }
         }
@@ -247,19 +241,19 @@ fn format_record(record: &RecordResponse) -> Line<'static> {
                 ));
             }
 
-            if let Some(attrs) = &span.attributes {
-                if let Some(obj) = attrs.as_object() {
-                    let filtered: Vec<String> = obj
-                        .iter()
-                        .filter(|(k, _)| !match_attr(k))
-                        .map(|(k, v)| format!("{}={}", k, v))
-                        .collect();
-                    if !filtered.is_empty() {
-                        spans.push(Span::styled(
-                            format!(" {}", filtered.join(" ")),
-                            Style::default().fg(Color::Gray),
-                        ));
-                    }
+            if let Some(attrs) = &span.attributes
+                && let Some(obj) = attrs.as_object()
+            {
+                let filtered: Vec<String> = obj
+                    .iter()
+                    .filter(|(k, _)| !match_attr(k))
+                    .map(|(k, v)| format!("{}={}", k, v))
+                    .collect();
+                if !filtered.is_empty() {
+                    spans.push(Span::styled(
+                        format!(" {}", filtered.join(" ")),
+                        Style::default().fg(Color::Gray),
+                    ));
                 }
             }
         }
@@ -269,19 +263,19 @@ fn format_record(record: &RecordResponse) -> Line<'static> {
                 Style::default().add_modifier(Modifier::ITALIC),
             ));
 
-            if let Some(attrs) = &event.attributes {
-                if let Some(obj) = attrs.as_object() {
-                    let filtered: Vec<String> = obj
-                        .iter()
-                        .filter(|(k, _)| !match_attr(k))
-                        .map(|(k, v)| format!("{}={}", k, v))
-                        .collect();
-                    if !filtered.is_empty() {
-                        spans.push(Span::styled(
-                            format!(" {}", filtered.join(" ")),
-                            Style::default().fg(Color::Gray),
-                        ));
-                    }
+            if let Some(attrs) = &event.attributes
+                && let Some(obj) = attrs.as_object()
+            {
+                let filtered: Vec<String> = obj
+                    .iter()
+                    .filter(|(k, _)| !match_attr(k))
+                    .map(|(k, v)| format!("{}={}", k, v))
+                    .collect();
+                if !filtered.is_empty() {
+                    spans.push(Span::styled(
+                        format!(" {}", filtered.join(" ")),
+                        Style::default().fg(Color::Gray),
+                    ));
                 }
             }
         }
@@ -623,42 +617,41 @@ async fn run_app<B: ratatui::backend::Backend>(
         })?;
 
         // Handle events with a short timeout for responsiveness
-        if event::poll(Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    if app.view.editing_filter {
-                        match key.code {
-                            KeyCode::Enter => {
-                                app.view.editing_filter = false;
-                                app.update_filter();
-                            }
-                            KeyCode::Esc => {
-                                app.view.editing_filter = false;
-                            }
-                            _ => {
-                                // Let tui-input handle all other keys
-                                app.filter_input.handle_event(&Event::Key(key));
-                            }
-                        }
-                    } else {
-                        match key.code {
-                            KeyCode::Char('q') => {
-                                return Ok(());
-                            }
-                            KeyCode::Char('f') => {
-                                app.view.editing_filter = true;
-                            }
-                            KeyCode::Char('s') => {
-                                app.view.spans = !app.view.spans;
-                            }
-                            KeyCode::Char('e') => {
-                                app.view.events = !app.view.events;
-                            }
-                            KeyCode::Char('l') => app.view.logs = !app.view.logs,
-
-                            _ => {}
-                        }
+        if event::poll(Duration::from_millis(50))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            if app.view.editing_filter {
+                match key.code {
+                    KeyCode::Enter => {
+                        app.view.editing_filter = false;
+                        app.update_filter();
                     }
+                    KeyCode::Esc => {
+                        app.view.editing_filter = false;
+                    }
+                    _ => {
+                        // Let tui-input handle all other keys
+                        app.filter_input.handle_event(&Event::Key(key));
+                    }
+                }
+            } else {
+                match key.code {
+                    KeyCode::Char('q') => {
+                        return Ok(());
+                    }
+                    KeyCode::Char('f') => {
+                        app.view.editing_filter = true;
+                    }
+                    KeyCode::Char('s') => {
+                        app.view.spans = !app.view.spans;
+                    }
+                    KeyCode::Char('e') => {
+                        app.view.events = !app.view.events;
+                    }
+                    KeyCode::Char('l') => app.view.logs = !app.view.logs,
+
+                    _ => {}
                 }
             }
         }
@@ -755,7 +748,7 @@ mod tests {
 
         let log_warn = LogResponse {
             id: 1,
-timestamp: 0,
+            timestamp: 0,
             service_name: None,
             level: Some(Level::Warn),
             target: Some("my_module::submodule".to_string()),
@@ -767,7 +760,7 @@ timestamp: 0,
 
         let log_info = LogResponse {
             id: 2,
-timestamp: 0,
+            timestamp: 0,
             service_name: None,
             level: Some(Level::Info),
             target: Some("my_module::submodule".to_string()),
@@ -791,7 +784,7 @@ timestamp: 0,
 
         let log_error_no_target = LogResponse {
             id: 3,
-timestamp: 0,
+            timestamp: 0,
             service_name: None,
             level: Some(Level::Error),
             target: None,
@@ -803,7 +796,7 @@ timestamp: 0,
 
         let log_info_no_target = LogResponse {
             id: 4,
-timestamp: 0,
+            timestamp: 0,
             service_name: None,
             level: Some(Level::Info),
             target: None,
@@ -829,7 +822,7 @@ timestamp: 0,
 
         let log_debug_my_module = LogResponse {
             id: 5,
-timestamp: 0,
+            timestamp: 0,
             service_name: None,
             level: Some(Level::Debug),
             target: Some("my_module::test".to_string()),
@@ -841,7 +834,7 @@ timestamp: 0,
 
         let log_debug_other = LogResponse {
             id: 6,
-timestamp: 0,
+            timestamp: 0,
             service_name: None,
             level: Some(Level::Debug),
             target: Some("other_module".to_string()),
@@ -869,7 +862,7 @@ timestamp: 0,
 
         let log = LogResponse {
             id: 7,
-timestamp: 0,
+            timestamp: 0,
             service_name: None,
             level: Some(Level::Info),
             target: Some("my_module::test".to_string()),

@@ -128,7 +128,7 @@ async fn test_otlp_log_ingestion_and_query() {
 
     let response = client
         .get(format!(
-            "http://127.0.0.1:{}/api/v1/logs?service_name=integration-test",
+            "http://127.0.0.1:{}/api/v1/records?service_name=integration-test",
             port
         ))
         .send()
@@ -225,7 +225,7 @@ async fn test_otlp_trace_ingestion_and_query() {
 
     let response = client
         .get(format!(
-            "http://127.0.0.1:{}/api/v1/spans?service_name=trace-test",
+            "http://127.0.0.1:{}/api/v1/records?service_name=trace-test",
             port
         ))
         .send()
@@ -308,7 +308,7 @@ async fn test_log_filtering() {
     // Query for ERROR level logs only
     let response = client
         .get(format!(
-            "http://127.0.0.1:{}/api/v1/logs?service_name=filter-test&level=ERROR",
+            "http://127.0.0.1:{}/api/v1/records?service_name=filter-test&level=ERROR",
             port
         ))
         .send()
@@ -672,7 +672,13 @@ async fn test_q_searches_text_and_attributes() {
     sleep(Duration::from_millis(100)).await;
     let client = reqwest::Client::new();
 
-    post(&client, port, "/v1/logs", log_request(1000, "Connection reset by peer")).await;
+    post(
+        &client,
+        port,
+        "/v1/logs",
+        log_request(1000, "Connection reset by peer"),
+    )
+    .await;
     post(&client, port, "/v1/logs", log_request(2000, "all fine")).await;
     post(&client, port, "/v1/traces", span_request(7, 3000)).await;
 
