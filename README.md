@@ -305,7 +305,10 @@ just dev-backend    # server with all features
 just dev-frontend   # Vite dev server for the web UI
 just dev-gen        # trace generator
 just dev-tui        # terminal UI
-just test           # cargo test and the web tests
+just lint           # rustfmt and clippy
+just test           # Rust tests
+just check-web      # type check the web UI
+just test-web       # web UI tests
 ```
 
 The web UI is a SvelteKit app in `web/`. Rust integration tests are in

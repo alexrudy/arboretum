@@ -7,154 +7,84 @@ on:
 name: CI
 
 env:
+  RUSTDOCFLAGS: "-Dwarnings"
   CARGO_TERM_COLOR: always
 
+# `rustup toolchain install` reads the version and components from
+# rust-toolchain.toml. What each job checks is defined in the Justfile.
+# Jobs that compile the crate need Node, because the build script runs
+# `npm run build` and embeds the web UI in the binary.
 jobs:
-  versions:
-    name: Determine toolchain versions
+  recipes:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    outputs:
-      stable: ${{ steps.stable.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Check
+            recipe: check
+          - name: Check features
+            recipe: check-all
+            tools: cargo-hack
+          - name: Docs
+            recipe: docs
+          - name: Tests
+            recipe: test
+          - name: Lints
+            recipe: lint
+          - name: Web UI checks
+            recipe: check-web
     steps:
       - name: Checkout sources
         uses: actions/checkout@v7
-      - name: Read pinned stable version
-        id: stable
-        run: |
-          set -euo pipefail
-          version=$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)
-          test -n "$version"
-          echo "Pinned stable: $version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Check that rust-version matches the pinned toolchain
-        run: |
-          set -euo pipefail
-          msrv=$(awk -F'"' '/^rust-version/{print $2}' Cargo.toml)
-          pinned="${{ steps.stable.outputs.version }}"
-          if [ "$msrv" != "$pinned" ]; then
-            echo "::error::rust-version in Cargo.toml ($msrv) does not match the channel in rust-toolchain.toml ($pinned)"
-            exit 1
-          fi
-
-  # Every job that compiles the crate also builds the web UI, because the
-  # build script runs `npm run build` and embeds the result in the binary.
-
-  lints:
-    name: Lints
-    runs-on: ubuntu-latest
-    needs: versions
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
       - name: Install Node
         uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
-
       - name: Install rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ needs.versions.outputs.stable }}
-          components: rustfmt, clippy
-
+        run: rustup toolchain install
+      - uses: extractions/setup-just@v4
       - name: Cache builds
         uses: Swatinem/rust-cache@v2
-
-      - name: Run cargo fmt
-        run: cargo fmt --all -- --check
-
-      - name: Run cargo clippy
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
-
-      - name: Run cargo clippy without optional features
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-  test:
-    name: Tests
-    runs-on: ubuntu-latest
-    needs: versions
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Install Node
-        uses: actions/setup-node@v6
         with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install rust toolchain
-        uses: dtolnay/rust-toolchain@master
+          key: ${{ matrix.recipe }}
+      - name: Install cargo tools
+        if: matrix.tools
+        uses: taiki-e/install-action@v2
         with:
-          toolchain: ${{ needs.versions.outputs.stable }}
-
-      - name: Cache builds
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run cargo test
-        run: cargo test --locked --all-features
-
-  web:
-    name: Web UI checks
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Install Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install dependencies
-        working-directory: web
-        run: npm ci
-
-      - name: Type check
-        working-directory: web
-        run: npm run check
+          tool: ${{ matrix.tools }}
+      - name: just ${{ matrix.recipe }}
+        run: just ${{ matrix.recipe }}
 
   artifact:
     name: Build binary
     runs-on: ubuntu-latest
-    needs: versions
     steps:
       - name: Checkout sources
         uses: actions/checkout@v7
-
       - name: Install Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
-
       - name: Install rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ needs.versions.outputs.stable }}
-          targets: x86_64-unknown-linux-gnu
-
+        run: rustup toolchain install
+      - uses: extractions/setup-just@v4
       - name: Cache builds
         uses: Swatinem/rust-cache@v2
         with:
-          key: x86_64-unknown-linux-gnu
-
-      # All features, so the published binary has the `tui` subcommand too.
-      - name: Run cargo build
-        run: cargo build --release --locked --all-features --target x86_64-unknown-linux-gnu
-
+          key: release
+      - name: just build
+        run: just build
       - name: Save the binary
         uses: actions/upload-artifact@v7
         with:
           name: arboretum-x86_64-unknown-linux-gnu
-          path: target/x86_64-unknown-linux-gnu/release/arboretum
+          path: target/release/arboretum
           if-no-files-found: error
           retention-days: 1
 
@@ -162,7 +92,7 @@ jobs:
     name: Publish
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
-    needs: [lints, test, web, artifact]
+    needs: [recipes, artifact]
     # Lets the job ask GitHub for an OIDC token, which it trades with Bastion.
     permissions:
       id-token: write
