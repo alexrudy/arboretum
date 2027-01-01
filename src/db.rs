@@ -1,9 +1,33 @@
 use crate::level::Level;
 use chrono::{Duration, Utc};
+use monarch_db::{MonarchDB, StaticMonarchConfiguration};
 use std::path::Path;
 use std::sync::Arc;
 use tokio_rusqlite::Connection as AsyncConnection;
 use tokio_rusqlite::rusqlite::{Connection, Result as SqliteResult, params};
+
+/// Why a database could not be opened or migrated.
+pub type OpenError = tokio_rusqlite::Error<monarch_db::Error>;
+
+fn open_error(error: tokio_rusqlite::rusqlite::Error) -> OpenError {
+    tokio_rusqlite::Error::Error(error.into())
+}
+
+/// The schema, which takes over from the count in `user_version`. Nothing is backed up:
+/// the database is a cache of recent telemetry.
+///
+/// An older build refuses a database with migrations it doesn't know, unless every one of
+/// them begins with `-- monarch: compatible`. Mark a new migration that way only if older
+/// builds can still read and write the database after it.
+fn monarch() -> MonarchDB {
+    MonarchDB::from(StaticMonarchConfiguration {
+        name: "arboretum",
+        // Left as SQLite has it.
+        enable_foreign_keys: false,
+        migrations: [include_str!("schema_1.sql")],
+    })
+    .with_user_version()
+}
 
 /// The tables that have a full-text index.
 ///
@@ -21,14 +45,6 @@ pub enum SearchSource {
 impl SearchSource {
     pub const ALL: [SearchSource; 3] = [Self::Logs, Self::Spans, Self::Events];
 
-    fn table(self) -> &'static str {
-        match self {
-            Self::Logs => "logs",
-            Self::Spans => "spans",
-            Self::Events => "span_events",
-        }
-    }
-
     /// Name of the full-text index for this table.
     pub fn index(self) -> &'static str {
         match self {
@@ -36,42 +52,6 @@ impl SearchSource {
             Self::Spans => "spans_fts",
             Self::Events => "span_events_fts",
         }
-    }
-
-    /// The indexed text for a row, as SQL over the row alias `row`
-    /// (`new` or `old` in a trigger, the table name in a plain query).
-    fn text_expr(self, row: &str) -> String {
-        let title = match self {
-            Self::Logs => "message",
-            Self::Spans | Self::Events => "name",
-        };
-        format!(
-            "coalesce({row}.{title}, '') || ' ' || coalesce(\
-                CASE WHEN json_valid({row}.attributes) \
-                THEN (SELECT group_concat(value, ' ') FROM json_each({row}.attributes)) END, '')"
-        )
-    }
-
-    fn search_index_ddl(self) -> String {
-        let (table, index) = (self.table(), self.index());
-        let new_text = self.text_expr("new");
-        format!(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS {index} USING fts5(text, tokenize = 'trigram');
-
-             CREATE TRIGGER IF NOT EXISTS {table}_search_insert AFTER INSERT ON {table} BEGIN
-                 INSERT INTO {index}(rowid, text) VALUES (new.id, {new_text});
-             END;
-
-             CREATE TRIGGER IF NOT EXISTS {table}_search_delete AFTER DELETE ON {table} BEGIN
-                 DELETE FROM {index} WHERE rowid = old.id;
-             END;"
-        )
-    }
-
-    fn search_index_backfill(self) -> String {
-        let (table, index) = (self.table(), self.index());
-        let text = self.text_expr(table);
-        format!("INSERT INTO {index}(rowid, text) SELECT id, {text} FROM {table};")
     }
 }
 
@@ -156,14 +136,12 @@ pub struct Database {
 }
 
 impl Database {
-    pub async fn new<P: AsRef<Path>>(path: P) -> Result<Self, tokio_rusqlite::Error> {
-        let conn = AsyncConnection::open(path).await?;
+    pub async fn new<P: AsRef<Path>>(path: P) -> Result<Self, OpenError> {
+        let conn = AsyncConnection::open(path).await.map_err(open_error)?;
 
         conn.call(|conn| {
             Self::configure(conn, true)?;
-            Self::create_tables(conn)?;
-            Self::migrate(conn)?;
-            Ok(())
+            monarch().migrations(conn).prepare()
         })
         .await?;
 
@@ -173,14 +151,14 @@ impl Database {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub async fn in_memory() -> Result<Self, tokio_rusqlite::Error> {
-        let conn = AsyncConnection::open_in_memory().await?;
+    pub async fn in_memory() -> Result<Self, OpenError> {
+        let conn = AsyncConnection::open_in_memory()
+            .await
+            .map_err(open_error)?;
 
         conn.call(|conn| {
             Self::configure(conn, false)?;
-            Self::create_tables(conn)?;
-            Self::migrate(conn)?;
-            Ok(())
+            monarch().migrations(conn).prepare()
         })
         .await?;
 
@@ -202,161 +180,6 @@ impl Database {
         // only runs delete triggers for that when this is on, and the search
         // index relies on those triggers to forget the old row.
         conn.pragma_update(None, "recursive_triggers", true)?;
-        Ok(())
-    }
-
-    /// Bring the schema up to date. `user_version` records how far a database
-    /// file has got, so new objects are added to existing files exactly once.
-    fn migrate(conn: &Connection) -> SqliteResult<()> {
-        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-
-        if version < 1 {
-            let tx = conn.unchecked_transaction()?;
-            for source in SearchSource::ALL {
-                tx.execute_batch(&source.search_index_ddl())?;
-            }
-            // Index whatever the tables already hold; new rows are covered by
-            // the triggers created above.
-            for source in SearchSource::ALL {
-                tx.execute_batch(&source.search_index_backfill())?;
-            }
-            tx.pragma_update(None, "user_version", 1)?;
-            tx.commit()?;
-        }
-
-        Ok(())
-    }
-
-    fn create_tables(conn: &Connection) -> SqliteResult<()> {
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp INTEGER NOT NULL,
-                service_name TEXT,
-                level INTEGER,
-                target TEXT,
-                message TEXT,
-                span_id TEXT,
-                trace_id TEXT,
-                attributes TEXT,
-                created_at INTEGER NOT NULL
-            )",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_logs_service_name ON logs(service_name)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_logs_target ON logs(target)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_logs_span_id ON logs(span_id)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS spans (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                trace_id TEXT NOT NULL,
-                span_id TEXT NOT NULL UNIQUE,
-                parent_span_id TEXT,
-                service_name TEXT,
-                name TEXT NOT NULL,
-                kind TEXT,
-                start_time INTEGER NOT NULL,
-                end_time INTEGER,
-                level INTEGER,
-                target TEXT,
-                attributes TEXT,
-                events TEXT,
-                status TEXT,
-                created_at INTEGER NOT NULL
-            )",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_spans_trace_id ON spans(trace_id)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_spans_span_id ON spans(span_id)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_spans_service_name ON spans(service_name)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_spans_target ON spans(target)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_spans_level ON spans(level)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS span_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                span_id TEXT NOT NULL,
-                trace_id TEXT NOT NULL,
-                service_name TEXT,
-                name TEXT NOT NULL,
-                timestamp INTEGER NOT NULL,
-                level INTEGER,
-                target TEXT,
-                attributes TEXT,
-                created_at INTEGER NOT NULL,
-                FOREIGN KEY (span_id) REFERENCES spans(span_id) ON DELETE CASCADE
-            )",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_span_events_span_id ON span_events(span_id)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_span_events_trace_id ON span_events(trace_id)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_span_events_timestamp ON span_events(timestamp)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_span_events_service_name ON span_events(service_name)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_span_events_level ON span_events(level)",
-            [],
-        )?;
-
         Ok(())
     }
 
@@ -1598,7 +1421,9 @@ mod search_tests {
         // A database from before search existed: tables and rows, user_version 0.
         {
             let conn = Connection::open(&path).unwrap();
-            Database::create_tables(&conn).unwrap();
+            let schema = include_str!("schema_1.sql");
+            let tables = &schema[..schema.find("CREATE VIRTUAL TABLE").unwrap()];
+            conn.execute_batch(tables).unwrap();
             conn.execute(
                 "INSERT INTO logs (timestamp, message, attributes, created_at)
                  VALUES (1, 'legacy entry', '{\"k\":\"needle\"}', 1)",
@@ -1614,6 +1439,31 @@ mod search_tests {
         drop(db);
         let db = Database::new(&path).await.unwrap();
         assert_eq!(search(&db, "legacy").await.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_database_counted_in_user_version_is_not_migrated_again() {
+        let dir = std::env::temp_dir().join(format!("arboretum-counted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        let _ = std::fs::remove_file(&path);
+
+        // As a build from before `monarch-db` left it: indexed, and counted as 1.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(include_str!("schema_1.sql")).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO logs (timestamp, message, created_at) VALUES (1, 'counted', 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Database::new(&path).await.unwrap();
+        assert_eq!(search(&db, "counted").await, ["counted"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
