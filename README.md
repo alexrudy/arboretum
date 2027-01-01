@@ -119,6 +119,9 @@ cp config.example.toml config.toml
 arboretum --config config.toml
 ```
 
+An unknown setting in the file is ignored with a warning. To look for them without starting
+Arboretum, run `arboretum config check config.toml`. With `--strict` it fails if there are any.
+
 A few details about cleanup:
 
 - Records older than `max_retention_seconds` are deleted every
