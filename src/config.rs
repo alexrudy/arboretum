@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use service_config::Loaded;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -21,15 +21,6 @@ pub struct Config {
 
     #[serde(default = "default_max_spans")]
     pub max_spans: Option<i64>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ConfigError {
-    #[error("Failed to read config file: {0}")]
-    Io(#[from] std::io::Error),
-
-    #[error("Failed to parse config file: {0}")]
-    Parse(#[from] toml::de::Error),
 }
 
 impl Default for Config {
@@ -70,11 +61,11 @@ fn default_max_spans() -> Option<i64> {
 }
 
 impl Config {
-    /// Load configuration from a TOML file
-    pub fn from_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self, ConfigError> {
-        let contents = fs::read_to_string(path)?;
-        let config: Config = toml::from_str(&contents)?;
-        Ok(config)
+    /// Load configuration from a TOML file.
+    ///
+    /// Unknown settings are ignored, and named beside the configuration.
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Loaded<Self>, service_config::Error> {
+        service_config::load(path.as_ref())
     }
 
     /// Load configuration from environment variables (fallback/override)
@@ -158,6 +149,21 @@ mod tests {
         assert_eq!(config.listen_addr, "0.0.0.0:3333");
         assert_eq!(config.max_retention_seconds, 7200);
         assert_eq!(config.cleanup_interval_seconds, 300);
+    }
+
+    #[test]
+    fn unknown_settings_are_named() {
+        let loaded: Loaded<Config> =
+            service_config::from_toml("max_log = 5\nmax_spans = 6").unwrap();
+        assert_eq!(loaded.config.max_spans, Some(6));
+        assert_eq!(loaded.unknown.iter().collect::<Vec<_>>(), ["max_log"]);
+    }
+
+    #[test]
+    fn example_config_has_no_unknown_settings() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.toml");
+        let loaded = Config::from_file(path).unwrap();
+        assert!(loaded.unknown.is_empty(), "{:?}", loaded.unknown);
     }
 
     #[test]

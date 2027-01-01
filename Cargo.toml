@@ -19,7 +19,7 @@ tower-http = { version = "0.6", features = ["trace", "cors", "decompression-gzip
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-toml = "0.8"
+service-config = { git = "https://github.com/alexrudy/emporium.git", features = ["clap"] }
 clap = { version = "4.5", features = ["derive"] }
 thiserror = "1.0"
 opentelemetry = "0.27"

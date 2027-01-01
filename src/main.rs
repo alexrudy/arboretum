@@ -2,7 +2,9 @@ use arboretum::config::Config;
 use arboretum::db::Database;
 use arboretum::server::{create_router, spawn_cleanup_task};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use service_config::ConfigCommand;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -27,6 +29,10 @@ enum Command {
         systemd: bool,
     },
 
+    /// Inspect the configuration
+    #[command(subcommand)]
+    Config(ConfigCommand),
+
     #[cfg(feature = "tui")]
     /// Run the TUI to view logs and traces
     Tui {
@@ -42,7 +48,7 @@ enum Command {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let args = Args::parse();
     let mut systemd = false;
     match args.command {
@@ -50,7 +56,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Command::Tui { url }) => {
             // For TUI, we don't want tracing output to interfere
             arboretum::tui::run(url).await?;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(Command::Config(command)) => {
+            let default = args.config.as_deref().unwrap_or(Path::new("config.toml"));
+            return Ok(command.run(default, |path| Config::from_file(path))?);
         }
         Some(Command::Serve { systemd: false }) | None => {}
         Some(Command::Serve { systemd: true }) => {
@@ -68,7 +78,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = if let Some(config_path) = args.config {
         info!("Loading configuration from file: {:?}", config_path);
-        Config::from_file(config_path)?.with_env_overrides()
+        let loaded = Config::from_file(config_path)?;
+        loaded.unknown.warn();
+        loaded.config.with_env_overrides()
     } else {
         info!("No configuration file provided, using environment variables and defaults");
         Config::from_env()
@@ -107,5 +119,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     axum::serve(listener, app).await?;
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
