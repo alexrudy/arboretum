@@ -46,3 +46,4 @@ indoc = "2.0"
 
 [build-dependencies]
 npm_rs = "1"
+vergen-gitcl = "10"

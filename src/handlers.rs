@@ -210,16 +210,26 @@ impl From<Stored<SpanEventRecord>> for SpanEventResponse {
     }
 }
 
-pub async fn get_metadata(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<crate::db::DatabaseStats>, AppError> {
+/// What the web UI shows in its footer.
+#[derive(Debug, Serialize)]
+pub struct Metadata {
+    /// The version of arboretum which is running.
+    version: &'static str,
+    #[serde(flatten)]
+    stats: crate::db::DatabaseStats,
+}
+
+pub async fn get_metadata(State(state): State<Arc<AppState>>) -> Result<Json<Metadata>, AppError> {
     let stats = state
         .db
         .get_stats()
         .await
         .map_err(|e| AppError::Internal(format!("Database error: {}", e)))?;
 
-    Ok(Json(stats))
+    Ok(Json(Metadata {
+        version: crate::VERSION,
+        stats,
+    }))
 }
 
 #[derive(Debug, Default, Deserialize)]

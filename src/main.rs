@@ -9,7 +9,7 @@ use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Parser, Debug)]
-#[command(name = "arboretum")]
+#[command(name = "arboretum", version = arboretum::VERSION)]
 #[command(about = "OpenTelemetry log and trace caching server", long_about = None)]
 struct Args {
     /// Path to configuration file (TOML)
