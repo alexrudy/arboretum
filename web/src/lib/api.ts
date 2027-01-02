@@ -65,6 +65,8 @@ export interface PaginatedResponse<T> {
 }
 
 export interface DatabaseStats {
+	/** The version of Arboretum which is running. */
+	version: string;
 	total_logs: number;
 	total_spans: number;
 	oldest_log_timestamp: number | null;

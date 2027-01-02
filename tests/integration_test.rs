@@ -54,6 +54,7 @@ async fn test_server_startup_and_health() {
     let metadata: serde_json::Value = response.json().await.unwrap();
     assert!(metadata.get("total_logs").is_some());
     assert!(metadata.get("total_spans").is_some());
+    assert_eq!(metadata["version"], arboretum::VERSION);
 }
 
 #[tokio::test]
